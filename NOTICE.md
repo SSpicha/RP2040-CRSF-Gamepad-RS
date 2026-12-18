@@ -34,6 +34,9 @@ absent; do not add one unilaterally.
 - Default AETR axis mapping and CH7..CH16 button mapping.
 - Axis scaling/deadband semantics, including the C++ integer asymmetry
   (center 991, spans 820/819).
+- Status LED semantics: WS2812 on GP16 with brightness 40; orange 150 ms blink
+  in passthrough, red 500 ms blink in failsafe, cyan/green for active link
+  with/without smoothing.
 
 The Rust implementation itself is new code: embassy async tasks, `crsf` crate
 parsing, a CRC32-protected flash config record and a host-side test harness.

@@ -7,6 +7,7 @@
 //!   * config (axes/buttons/deadband) persisted in the last two flash sectors
 //!   * CLI compatible with the companion app: status/channels/map/config/save
 //!   * `serialpassthrough` raw bridge for ELRS/Betaflight configurator workflows
+//!   * status LEDs: WS2812 on GP16 (upstream colors/brightness) + GP25 link LED
 //!
 //! Pure logic lives in `crsf-core` and is unit-tested on the host.
 
@@ -15,19 +16,22 @@
 
 use core::cell::Cell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crsf_core::{
     build_report_cfg, config_json, decode_config, encode_config, map_json, parse_passthrough_baud,
-    status_json, Channels, Config, Metrics, DEFAULT_CONFIG, PROTO,
+    status_json, status_led_color, Channels, Config, LedColor, Metrics, DEFAULT_CONFIG, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_rp::bind_interrupts;
+use embassy_rp::dma::InterruptHandler as DmaInterruptHandler;
 use embassy_rp::flash::{Blocking, Flash, ERASE_SIZE};
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{FLASH, UART0, USB};
+use embassy_rp::peripherals::{DMA_CH0, FLASH, PIO0, UART0, USB};
+use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
+use embassy_rp::pio_programs::ws2812::{Grb, PioWs2812, PioWs2812Program};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart};
 use embassy_rp::usb::{Driver, InterruptHandler as UsbInterruptHandler};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -41,11 +45,14 @@ use embassy_usb::class::hid::{
 };
 use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
 use static_cell::StaticCell;
+use smart_leds::RGB8;
 use {defmt_rtt as _, panic_probe as _};
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => UsbInterruptHandler<USB>;
     UART0_IRQ => BufferedInterruptHandler<UART0>;
+    PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
+    DMA_IRQ_0 => DmaInterruptHandler<DMA_CH0>;
 });
 
 const CRSF_BAUD: u32 = 420_000;
@@ -197,6 +204,8 @@ static TO_UART: Channel<CriticalSectionRawMutex, Chunk, 8> = Channel::new();
 static TO_CDC: Channel<CriticalSectionRawMutex, Chunk, 8> = Channel::new();
 /// `cli_task` -> `uart_task`: switch the UART to raw passthrough at this baud.
 static ENTER_PT: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+/// Set once passthrough is entered; reset only by the MCU reboot that exits it.
+static PT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Reboot without waiting for USB to settle; the device comes back in gamepad mode.
 async fn reboot_to_gamepad() -> ! {
@@ -354,10 +363,7 @@ fn snapshot() -> Channels {
 // ---------------------------------------------------------------------------
 
 #[embassy_executor::task]
-async fn hid_task(
-    mut hid: HidWriter<'static, Driver<'static, USB>, 16>,
-    mut led: Output<'static>,
-) -> ! {
+async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
     let mut next = Instant::now();
     let mut last = Instant::now();
     let mut window_start = Instant::now();
@@ -378,18 +384,11 @@ async fn hid_task(
         window_jitter = window_jitter.max(dt_us);
 
         let snap = snapshot();
-        let active = snap.is_active();
         let cfg = config();
         let report = build_report_cfg(&snap, &cfg);
 
         if hid.write(&report).await.is_ok() {
             window_count += 1;
-        }
-
-        if active {
-            led.set_high();
-        } else {
-            led.set_low();
         }
 
         if now - window_start >= Duration::from_secs(1) {
@@ -405,6 +404,44 @@ async fn hid_task(
             window_missed = 0;
             window_start = now;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status LEDs: WS2812 on GP16 (upstream colors) + plain LED on GP25
+// ---------------------------------------------------------------------------
+
+/// Polls status at 100 Hz and writes the WS2812 only when the dimmed color
+/// changes. Blink phases come from uptime, so timing does not accumulate drift.
+/// Colors: passthrough orange 150 ms blink, failsafe red 500 ms blink, active
+/// link green (cyan once smoothing exists); brightness 40, GRB order.
+#[embassy_executor::task]
+async fn led_task(
+    mut ws2812: PioWs2812<'static, PIO0, 0, 1, Grb>,
+    mut led25: Output<'static>,
+) -> ! {
+    let mut last: Option<LedColor> = None;
+    loop {
+        let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
+        let active = snapshot().is_active();
+        let color = status_led_color(
+            PT_ACTIVE.load(Ordering::Relaxed),
+            active,
+            false, // PT1 smoothing is not ported yet -> green, never cyan
+            now_ms,
+        );
+        if last != Some(color) {
+            let px = [RGB8 { r: color.r, g: color.g, b: color.b }];
+            ws2812.write(&px).await;
+            last = Some(color);
+        }
+        // Keep the on-board Pico LED as a simple link indicator.
+        if active {
+            led25.set_high();
+        } else {
+            led25.set_low();
+        }
+        Timer::after_millis(10).await;
     }
 }
 
@@ -655,6 +692,7 @@ async fn cli_task(
                                     // Same text as the C++ upstream so ELRS
                                     // Configurator's Betaflight passthrough flow works.
                                     reply(&mut cdc, "Entering Passthrough mode...\r\n").await;
+                                    PT_ACTIVE.store(true, Ordering::Relaxed);
                                     ENTER_PT.signal(baud);
                                     passthrough_bridge(cdc).await;
                                 }
@@ -759,9 +797,13 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(defmt::unwrap!(uart_task(uart)));
 
-    // --- HID + status LED (GP25 on a plain Pico) ---
+    // --- status LEDs: WS2812 on GP16 (upstream pin) + plain LED on GP25 ---
+    let Pio { mut common, sm0, .. } = Pio::new(p.PIO0, Irqs);
+    let ws2812_program = PioWs2812Program::new(&mut common);
+    let ws2812 = PioWs2812::new(&mut common, sm0, p.DMA_CH0, Irqs, p.PIN_16, &ws2812_program);
     let led = Output::new(p.PIN_25, Level::Low);
-    spawner.spawn(defmt::unwrap!(hid_task(hid, led)));
+    spawner.spawn(defmt::unwrap!(led_task(ws2812, led)));
+    spawner.spawn(defmt::unwrap!(hid_task(hid)));
 
     loop {
         Timer::after_secs(60).await;

@@ -16,6 +16,58 @@ pub const DEADBAND: i32 = 4;
 pub const FAILSAFE_MS: u64 = 500;
 pub const BUTTON_TH: u16 = 1500;
 pub const PASSTHROUGH_DEFAULT_BAUD: u32 = 420_000;
+/// Status LED brightness, same 0..255 scale as upstream `setBrightness(40)`.
+pub const LED_BRIGHTNESS: u8 = 40;
+
+/// Packed 0..255 RGB color (kept local so `crsf-core` stays hardware-free).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl LedColor {
+    pub const OFF: Self = Self { r: 0, g: 0, b: 0 };
+}
+
+/// Dim a color like `Adafruit_NeoPixel::setBrightness` (`component * b >> 8`).
+pub fn scale_led(color: LedColor, brightness: u8) -> LedColor {
+    let s = |c: u8| ((c as u16 * brightness as u16) >> 8) as u8;
+    LedColor { r: s(color.r), g: s(color.g), b: s(color.b) }
+}
+
+/// Status color for the WS2812 on GP16, matching the upstream C++ patterns:
+/// - passthrough: orange (255,100,0), blinking every 150 ms;
+/// - gamepad failsafe: red (255,0,0), blinking every 500 ms;
+/// - active link: cyan (0,255,255) when smoothing is on, else green (0,255,0).
+///
+/// All colors are scaled by `LED_BRIGHTNESS`; `now_ms` is the uptime in ms.
+pub fn status_led_color(
+    passthrough: bool,
+    active: bool,
+    smoothing: bool,
+    now_ms: u32,
+) -> LedColor {
+    let raw = if passthrough {
+        if (now_ms / 150) % 2 != 0 {
+            LedColor { r: 255, g: 100, b: 0 }
+        } else {
+            LedColor::OFF
+        }
+    } else if !active {
+        if (now_ms / 500) % 2 != 0 {
+            LedColor { r: 255, g: 0, b: 0 }
+        } else {
+            LedColor::OFF
+        }
+    } else if smoothing {
+        LedColor { r: 0, g: 255, b: 255 }
+    } else {
+        LedColor { r: 0, g: 255, b: 0 }
+    };
+    scale_led(raw, LED_BRIGHTNESS)
+}
 
 /// Protocol/version string reported by the fork (not the upstream 4.x line).
 pub const PROTO: &str = "0.2.0-fork";
@@ -514,6 +566,34 @@ mod tests {
         assert_eq!(parse_passthrough_baud("serialpassthrough nope"), Err("bad baud"));
         assert_eq!(parse_passthrough_baud("serialpassthrough 0 nope"), Err("bad baud"));
         assert_eq!(parse_passthrough_baud("serialpassthrough 0 99999999"), Err("bad baud"));
+    }
+
+    #[test]
+    fn status_led_patterns_match_upstream() {
+        let green = scale_led(LedColor { r: 0, g: 255, b: 0 }, LED_BRIGHTNESS);
+        let cyan = scale_led(LedColor { r: 0, g: 255, b: 255 }, LED_BRIGHTNESS);
+        let red = scale_led(LedColor { r: 255, g: 0, b: 0 }, LED_BRIGHTNESS);
+        let orange = scale_led(LedColor { r: 255, g: 100, b: 0 }, LED_BRIGHTNESS);
+        assert_eq!((green.g, red.r, orange.r, orange.g), (39, 39, 39, 15));
+
+        // Active link: solid green, or cyan when smoothing is enabled.
+        assert_eq!(status_led_color(false, true, false, 0), green);
+        assert_eq!(status_led_color(false, true, true, 12345), cyan);
+
+        // Failsafe: red blink, 500 ms off / 500 ms on.
+        assert_eq!(status_led_color(false, false, false, 0), LedColor::OFF);
+        assert_eq!(status_led_color(false, false, false, 499), LedColor::OFF);
+        assert_eq!(status_led_color(false, false, false, 500), red);
+        assert_eq!(status_led_color(false, false, false, 999), red);
+        assert_eq!(status_led_color(false, false, false, 1000), LedColor::OFF);
+
+        // Passthrough: orange blink, 150 ms off / 150 ms on; wins over link state.
+        assert_eq!(status_led_color(true, false, false, 0), LedColor::OFF);
+        assert_eq!(status_led_color(true, false, false, 149), LedColor::OFF);
+        assert_eq!(status_led_color(true, true, true, 150), orange);
+        assert_eq!(status_led_color(true, false, false, 299), orange);
+        assert_eq!(status_led_color(true, false, false, 300), LedColor::OFF);
+        assert_eq!(status_led_color(true, false, false, 450), orange);
     }
 
     #[test]

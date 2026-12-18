@@ -27,22 +27,25 @@ that runs on the MCU.
 | CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 107 checks |
 | `serialpassthrough` raw CDC↔UART bridge | ✅ | text reply + raw bytes, custom baud, 5 s idle watchdog + DTR-drop exit, HID stays at 1 kHz failsafe |
 | ELRS Configurator end-to-end (real receiver) | ⏳ | protocol shape matches upstream; verify with receiver |
-| Smoothing (PT1), profiles, Expo/rates, WS2812 | ⏳ | not ported yet |
+| WS2812 status LED on GP16 (upstream colors) + plain LED on GP25 | ✅ | PIO+DMA 800 kHz GRB, brightness 40: orange 150 ms blink = passthrough, red 500 ms blink = failsafe, green = active link (cyan when smoothing is ported); GP25 on while active |
+| Smoothing (PT1), profiles, Expo/rates | ⏳ | not ported yet |
 | XInput / VID-PID spoof | ❌ | deliberately not implemented yet |
 
 Latest run on real hardware (RP2040 Pico + CH340 adapter, no receiver):
-**107/107 harness checks**, 16/16 host unit tests, `hid_hz=1000`,
-`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.3 ms`; passthrough verified
+**107/107 harness checks**, 17/17 host unit tests, `hid_hz=1000`,
+`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.4 ms`; passthrough verified
 bidirectionally at 420000 and 115200 baud (65/65 and 60/60 raw bytes exact),
 idle watchdog reboot measured at 5.03 s, CDC-close exit at 0.94 s.
+The WS2812 status task is flashed and its color/blink patterns are covered by
+host unit tests; no HID-rate impact (the same 107 checks pass).
 
 ## Layout
 
 ```
 crsf-core/   #![no_std] hardware-independent logic + tests (runs on host)
-  axis mapping, HID report builder, failsafe, JSON replies, CLI parsing, config codec
+  axis mapping, HID report builder, failsafe, JSON replies, CLI parsing, config codec, LED patterns
 firmware/    # embassy-rp firmware (binary crsf-gamepad-rs)
-  USB composite, UART task (CRSF / passthrough), 1 kHz HID task, CDC CLI, flash config slots
+  USB composite, UART task (CRSF / passthrough), 1 kHz HID task, WS2812 LED task, CDC CLI, flash slots
 tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker; flash.py: UF2 flashing
 ```
 
@@ -57,7 +60,7 @@ Prerequisites: Rust stable, `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 rustup target add thumbv6m-none-eabi
 cargo install elf2uf2-rs
 
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 16 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 17 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 ```
@@ -73,7 +76,14 @@ the bootloader (no BOOTSEL needed).
   duplex (CDC → receiver direction, required for passthrough/configurator use).
 - CRSF receiver: `TX → GP1`, `GND → GND` (same UART0 RX; receiver is
   half-duplex on that single wire, as usual).
-- Status LED: GP25 (on when link active; off in failsafe/passthrough).
+- WS2812 status LED (one pixel, GRB, e.g. an onboard NeoPixel): data in ←
+  **GP16 (pin 21)**, module power per its spec (5 V/VBUS or 3.3 V if supported),
+  common GND; logic is 3.3 V, brightness is fixed at 40/255.
+  - orange blinking every 150 ms: passthrough mode;
+  - red blinking every 500 ms: failsafe / no CRSF link;
+  - green: CRSF link active (cyan will indicate active + smoothing once PT1 is ported).
+- Plain LED on **GP25** (on-board Pico LED): on while the CRSF link is active,
+  off in failsafe/passthrough. You can use either LED or both.
 
 ## CLI protocol (over CDC, JSON lines)
 
@@ -156,5 +166,5 @@ Scenarios (107 checks):
 
 - Verify `serialpassthrough` against the real ELRS Configurator and a receiver.
 - More config fields: smoothing cutoff, expo/rates, profiles, button modes.
-- Board profiles / pin config, WS2812 status LED.
+- Board profiles / pin config, configurable LED pin/brightness.
 - Decide licensing with the upstream author before any public release.
