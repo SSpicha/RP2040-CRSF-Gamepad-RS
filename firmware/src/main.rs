@@ -6,6 +6,7 @@
 //!   * timer-driven 1 kHz HID cadence, measured jitter, protocol-correct failsafe
 //!   * config (axes/buttons/deadband) persisted in the last two flash sectors
 //!   * CLI compatible with the companion app: status/channels/map/config/save
+//!   * `serialpassthrough` raw bridge for ELRS/Betaflight configurator workflows
 //!
 //! Pure logic lives in `crsf-core` and is unit-tested on the host.
 
@@ -17,11 +18,12 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crsf_core::{
-    build_report_cfg, config_json, decode_config, encode_config, map_json, status_json, Channels,
-    Config, Metrics, DEFAULT_CONFIG, PROTO,
+    build_report_cfg, config_json, decode_config, encode_config, map_json, parse_passthrough_baud,
+    status_json, Channels, Config, Metrics, DEFAULT_CONFIG, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_rp::bind_interrupts;
 use embassy_rp::flash::{Blocking, Flash, ERASE_SIZE};
 use embassy_rp::gpio::{Level, Output};
@@ -30,6 +32,8 @@ use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart};
 use embassy_rp::usb::{Driver, InterruptHandler as UsbInterruptHandler};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::class::hid::{
@@ -49,6 +53,10 @@ const FLASH_SIZE: usize = 2 * 1024 * 1024;
 /// Last two 4 KiB sectors of the 2 MiB flash are reserved for config.
 const CFG_SECTOR_A: u32 = 0x1F_E000;
 const CFG_SECTOR_B: u32 = 0x1F_F000;
+
+/// Passthrough: reboot back to gamepad mode after this long without any byte
+/// (only once at least one byte has been exchanged), same watchdog as upstream.
+const PT_IDLE_REBOOT_MS: u64 = 5000;
 
 type CfgFlash = Flash<'static, FLASH, Blocking, FLASH_SIZE>;
 
@@ -160,27 +168,145 @@ fn save_config(flash: &mut CfgFlash, cfg: &Config, seq: u32) -> Result<u32, ()> 
 }
 
 // ---------------------------------------------------------------------------
-// CRSF: UART -> parser -> shared snapshot
+// CRSF / UART: gamepad mode parses CRSF; passthrough mode pumps raw bytes
 // ---------------------------------------------------------------------------
 
+/// One CDC/USB-FS-sized chunk travelling through the passthrough channels.
+#[derive(Clone, Copy)]
+struct Chunk {
+    len: u8,
+    data: [u8; 64],
+}
+
+impl Chunk {
+    fn new(bytes: &[u8]) -> Self {
+        let mut data = [0u8; 64];
+        let len = bytes.len().min(data.len());
+        data[..len].copy_from_slice(&bytes[..len]);
+        Self { len: len as u8, data }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+}
+
+/// CDC -> UART byte chunks (filled by the CLI task, drained by `uart_task`).
+static TO_UART: Channel<CriticalSectionRawMutex, Chunk, 8> = Channel::new();
+/// UART -> CDC byte chunks (filled by `uart_task`, drained by the CLI task).
+static TO_CDC: Channel<CriticalSectionRawMutex, Chunk, 8> = Channel::new();
+/// `cli_task` -> `uart_task`: switch the UART to raw passthrough at this baud.
+static ENTER_PT: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+
+/// Reboot without waiting for USB to settle; the device comes back in gamepad mode.
+async fn reboot_to_gamepad() -> ! {
+    Timer::after_millis(20).await;
+    cortex_m::peripheral::SCB::sys_reset();
+}
+
+/// Raw bidirectional bridge between CDC and UART (ELRS/Betaflight configurator
+/// style serial passthrough). Runs until idle timeout / host disconnect, then
+/// reboots back into gamepad mode. Never returns.
+async fn run_passthrough(uart: &mut BufferedUart, baud: u32) -> ! {
+    use embedded_io_async::{Read as _, ReadReady as _, Write as _};
+
+    info!("passthrough: uart at {} baud", baud);
+    uart.set_baudrate(baud);
+
+    // Drop bytes still buffered from the CRSF stream before the switch.
+    let mut drain = [0u8; 64];
+    loop {
+        match uart.read_ready() {
+            Ok(true) => {
+                if !matches!(uart.read(&mut drain).await, Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    enum Event {
+        Uart(Result<usize, uart::Error>),
+        Cdc(Chunk),
+        Idle,
+    }
+
+    let mut rx_buf = [0u8; 64];
+    let mut last_data: Option<Instant> = None;
+    loop {
+        let ev = match last_data {
+            Some(t) => {
+                let deadline = t + Duration::from_millis(PT_IDLE_REBOOT_MS);
+                match select3(
+                    uart.read(&mut rx_buf),
+                    TO_UART.receive(),
+                    Timer::at(deadline),
+                )
+                .await
+                {
+                    Either3::First(r) => Event::Uart(r),
+                    Either3::Second(c) => Event::Cdc(c),
+                    Either3::Third(()) => Event::Idle,
+                }
+            }
+            None => match select(uart.read(&mut rx_buf), TO_UART.receive()).await {
+                Either::First(r) => Event::Uart(r),
+                Either::Second(c) => Event::Cdc(c),
+            },
+        };
+
+        match ev {
+            Event::Uart(Ok(0)) => {}
+            Event::Uart(Ok(n)) => {
+                last_data = Some(Instant::now());
+                TO_CDC.send(Chunk::new(&rx_buf[..n])).await;
+            }
+            Event::Uart(Err(_)) => {
+                // Framing/break/overrun: ignore; the next read starts clean.
+                Timer::after_millis(1).await;
+            }
+            Event::Cdc(chunk) => {
+                last_data = Some(Instant::now());
+                if uart.write_all(chunk.bytes()).await.is_err() {
+                    warn!("passthrough: uart tx error");
+                }
+            }
+            Event::Idle => {
+                info!(
+                    "passthrough: idle for {} ms, rebooting to gamepad",
+                    PT_IDLE_REBOOT_MS
+                );
+                reboot_to_gamepad().await;
+            }
+        }
+    }
+}
+
 #[embassy_executor::task]
-async fn crsf_task(mut uart: BufferedUart) -> ! {
+async fn uart_task(mut uart: BufferedUart) -> ! {
     let mut parser = crsf::PacketParser::<256>::new();
     let mut buf = [0u8; 64];
     let mut frames: u32 = 0;
 
     loop {
-        let n = match embedded_io_async::Read::read(&mut uart, &mut buf).await {
-            Ok(0) => {
+        let ev = select(
+            embedded_io_async::Read::read(&mut uart, &mut buf),
+            ENTER_PT.wait(),
+        )
+        .await;
+        let n = match ev {
+            Either::First(Ok(0)) => {
                 Timer::after_millis(1).await;
                 continue;
             }
-            Ok(n) => n,
-            Err(_) => {
+            Either::First(Ok(n)) => n,
+            Either::First(Err(_)) => {
                 warn!("uart error");
                 Timer::after_millis(10).await;
                 continue;
             }
+            Either::Second(baud) => run_passthrough(&mut uart, baud).await,
         };
 
         parser.push_bytes(&buf[..n]);
@@ -300,6 +426,54 @@ async fn reply_error(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, msg: 
     let mut s: heapless::String<192> = heapless::String::new();
     let _ = write!(s, "{{\"type\":\"error\",\"msg\":\"{}\"}}\n", msg);
     reply(cdc, s.as_str()).await;
+}
+
+/// Raw byte bridge once passthrough has been requested: CDC -> `TO_UART`,
+/// `TO_CDC` -> CDC. Reboots back to gamepad mode on host disconnect, DTR drop
+/// or USB error. Never returns (the UART task owns the idle watchdog).
+async fn passthrough_bridge(cdc: CdcAcmClass<'static, Driver<'static, USB>>) -> ! {
+    let (mut sender, mut receiver, control) = cdc.split_with_control();
+    let mut buf = [0u8; 64];
+    let mut saw_data = false;
+    let mut dtr_seen = control.dtr();
+    info!("passthrough: CDC bridge active (dtr={})", dtr_seen);
+
+    loop {
+        let ev = select3(
+            receiver.read_packet(&mut buf),
+            TO_CDC.receive(),
+            control.control_changed(),
+        )
+        .await;
+        match ev {
+            Either3::First(Ok(n)) => {
+                if n > 0 {
+                    saw_data = true;
+                    TO_UART.send(Chunk::new(&buf[..n])).await;
+                }
+            }
+            Either3::First(Err(_)) => {
+                info!("passthrough: CDC read error, rebooting to gamepad");
+                reboot_to_gamepad().await;
+            }
+            Either3::Second(chunk) => {
+                if sender.write_packet(chunk.bytes()).await.is_err() {
+                    info!("passthrough: CDC write error, rebooting to gamepad");
+                    reboot_to_gamepad().await;
+                }
+            }
+            Either3::Third(()) => {
+                let dtr = control.dtr();
+                if dtr_seen && !dtr && saw_data {
+                    info!("passthrough: host dropped DTR, rebooting to gamepad");
+                    reboot_to_gamepad().await;
+                }
+                if dtr {
+                    dtr_seen = true;
+                }
+            }
+        }
+    }
 }
 
 fn apply_set(line: &str) -> Result<(), &'static str> {
@@ -440,9 +614,6 @@ async fn handle_line(
             Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
             Err(msg) => reply_error(cdc, msg).await,
         },
-        _ if line.starts_with("serialpassthrough") => {
-            reply(cdc, "{\"type\":\"error\",\"msg\":\"passthrough_not_yet\"}\n").await
-        }
         "" => {}
         other => {
             let mut s: heapless::String<192> = heapless::String::new();
@@ -478,7 +649,20 @@ async fn cli_task(
             match b {
                 b'\r' | b'\n' => {
                     if !line.is_empty() {
-                        handle_line(&mut cdc, line.as_str(), &mut flash).await;
+                        if line.starts_with("serialpassthrough") {
+                            match parse_passthrough_baud(line.as_str()) {
+                                Ok(baud) => {
+                                    // Same text as the C++ upstream so ELRS
+                                    // Configurator's Betaflight passthrough flow works.
+                                    reply(&mut cdc, "Entering Passthrough mode...\r\n").await;
+                                    ENTER_PT.signal(baud);
+                                    passthrough_bridge(cdc).await;
+                                }
+                                Err(msg) => reply_error(&mut cdc, msg).await,
+                            }
+                        } else {
+                            handle_line(&mut cdc, line.as_str(), &mut flash).await;
+                        }
                         line.clear();
                     }
                 }
@@ -560,19 +744,20 @@ async fn main(spawner: Spawner) {
     // --- CRSF UART: GP0 = TX, GP1 = RX ---
     let mut uart_cfg = uart::Config::default();
     uart_cfg.baudrate = CRSF_BAUD;
-    static TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+    // TX needs room for full-speed passthrough bursts; RX already holds 1 KiB.
+    static TX_BUF: StaticCell<[u8; 256]> = StaticCell::new();
     static RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
     let uart = BufferedUart::new(
         p.UART0,
         p.PIN_0,
         p.PIN_1,
         Irqs,
-        TX_BUF.init([0; 64]),
+        TX_BUF.init([0; 256]),
         RX_BUF.init([0; 1024]),
         uart_cfg,
     );
 
-    spawner.spawn(defmt::unwrap!(crsf_task(uart)));
+    spawner.spawn(defmt::unwrap!(uart_task(uart)));
 
     // --- HID + status LED (GP25 on a plain Pico) ---
     let led = Output::new(p.PIN_25, Level::Low);

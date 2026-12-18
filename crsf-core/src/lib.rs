@@ -15,6 +15,7 @@ pub const CRSF_CENTER: u16 = 992;
 pub const DEADBAND: i32 = 4;
 pub const FAILSAFE_MS: u64 = 500;
 pub const BUTTON_TH: u16 = 1500;
+pub const PASSTHROUGH_DEFAULT_BAUD: u32 = 420_000;
 
 /// Protocol/version string reported by the fork (not the upstream 4.x line).
 pub const PROTO: &str = "0.2.0-fork";
@@ -244,6 +245,27 @@ pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
     push_buttons_json(&mut s, cfg);
     let _ = s.push('}');
     s
+}
+
+/// Parse `serialpassthrough [baud]` or `serialpassthrough <port> <baud>`.
+///
+/// The last token is the baud rate (Betaflight CLI style, e.g.
+/// `serialpassthrough 0 115200`); a bare command or a single `0` (port
+/// placeholder) select the CRSF default of 420000.
+pub fn parse_passthrough_baud(line: &str) -> Result<u32, &'static str> {
+    let mut args = line.split_whitespace().skip(1);
+    let first = args.next();
+    let last = args.last();
+    let baud = match (first, last) {
+        (None, _) => PASSTHROUGH_DEFAULT_BAUD,
+        (Some(tok), None) if tok == "0" => PASSTHROUGH_DEFAULT_BAUD,
+        (Some(tok), None) => tok.parse::<u32>().map_err(|_| "bad baud")?,
+        (Some(_), Some(tok)) => tok.parse::<u32>().map_err(|_| "bad baud")?,
+    };
+    if baud < 1200 || baud > 4_000_000 {
+        return Err("bad baud");
+    }
+    Ok(baud)
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +499,21 @@ mod tests {
         let mut bad = bytes;
         bad[4] ^= 0x02; // version
         assert!(decode_config(&bad).is_none());
+    }
+
+    #[test]
+    fn passthrough_baud_parsing() {
+        assert_eq!(parse_passthrough_baud("serialpassthrough"), Ok(420_000));
+        assert_eq!(parse_passthrough_baud("serialpassthrough 0"), Ok(420_000));
+        // Single token = baud (upstream ignored it, our CLI documents it).
+        assert_eq!(parse_passthrough_baud("serialpassthrough 115200"), Ok(115200));
+        // Betaflight CLI style: last token is the baud.
+        assert_eq!(parse_passthrough_baud("serialpassthrough 0 420000"), Ok(420_000));
+        assert_eq!(parse_passthrough_baud("serialpassthrough 1 230400"), Ok(230_400));
+        assert_eq!(parse_passthrough_baud("serialpassthrough 50"), Err("bad baud"));
+        assert_eq!(parse_passthrough_baud("serialpassthrough nope"), Err("bad baud"));
+        assert_eq!(parse_passthrough_baud("serialpassthrough 0 nope"), Err("bad baud"));
+        assert_eq!(parse_passthrough_baud("serialpassthrough 0 99999999"), Err("bad baud"));
     }
 
     #[test]

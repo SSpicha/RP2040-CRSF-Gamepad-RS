@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""CRSF-over-USB-UART debug harness for the rust-spike firmware.
+"""CRSF-over-USB-UART debug harness for the RP2040-CRSF-Gamepad-RS fork.
 
 The harness plays the role of a CRSF receiver/transmitter chain:
   * sends RcChannelsPacked frames (or noise / bad CRC / silence) to the Pico
     over a 3.3V USB-UART adapter at 420000 8N1 (adapter TX -> Pico GP1);
   * reads the real 16-byte HID input reports Windows receives from the Pico
     (via hid.dll, report ID 0 is stripped);
-  * queries the Pico CLI over CDC-ACM (`app get status`, etc.) and asserts.
+  * queries the Pico CLI over CDC-ACM (`app get status`, etc.) and asserts;
+  * exercises `serialpassthrough` in both directions (needs adapter RX <- Pico GP0).
 
 Usage:
   python crsf_debug.py --sim COMn           # auto-detects the Pico CDC port
@@ -673,6 +674,127 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     r.check("HID default mapping after reset (X=32767)", axes[0] == 32767 and btn == 0,
             f"axes={axes}, btn={btn:#06x}")
     neutral(); settle(150)
+
+    # ---------------------------------------------------------------- 12
+    print("\n== 12. serialpassthrough: raw CDC <-> UART, baud change, watchdog, exit ==")
+
+    def read_n(ser, n, timeout=1.5):
+        out = b""
+        end = time.monotonic() + timeout
+        while len(out) < n and time.monotonic() < end:
+            chunk = ser.read(n - len(out))
+            if chunk:
+                out += chunk
+        return out
+
+    err = pico.json("serialpassthrough bogus")
+    r.check("bad baud rejected, CLI still in gamepad mode", err.get("type") == "error", str(err))
+    err = pico.json("serialpassthrough 50")
+    r.check("out-of-range baud rejected", err.get("type") == "error", str(err))
+
+    sim.set_mode("silent"); settle(200)
+    sim.ser.timeout = 0.02
+    sim.ser.reset_input_buffer(); pico.ser.reset_input_buffer()
+    reply = pico.cmd("serialpassthrough 420000")
+    r.check("serialpassthrough 420000 -> upstream text reply",
+            reply == "Entering Passthrough mode...", repr(reply))
+    settle(120)
+    sim.ser.reset_input_buffer(); pico.ser.reset_input_buffer()
+
+    pat_uc = bytes([0xAA, 0x55, 0x00, 0xFF, 0x0D, 0x0A, 0x7F, 0x80]) + b"UART->CDC" + bytes(range(48))
+    sim.ser.write(pat_uc)
+    got_uc = read_n(pico.ser, len(pat_uc))
+    r.check("UART -> CDC raw, 8-bit transparent", got_uc == pat_uc,
+            f"sent {len(pat_uc)}, got {len(got_uc)}: {got_uc[:24].hex()}")
+
+    pat_cu = bytes([0x01, 0x02, 0x7F, 0x80, 0x00, 0xFF, 0x1B, 0x0A]) + b"CDC->UART" + bytes(range(48))
+    pico.ser.write(pat_cu)
+    got_cu = read_n(sim.ser, len(pat_cu))
+    r.check("CDC -> UART raw, 8-bit transparent", got_cu == pat_cu,
+            f"sent {len(pat_cu)}, got {len(got_cu)}: {got_cu[:24].hex()}")
+
+    settle(700)  # CRSF parser is bypassed -> HID must fall back to failsafe
+    axes, btn = hid.decode()
+    rate = hid.rate_hz(0.5)
+    r.check("during passthrough HID keeps streaming failsafe",
+            axes == [0, 0, -32767, 0, 0, 0] and btn == 0, f"axes={axes}, btn={btn:#x}")
+    r.check("HID stays ~1 kHz during passthrough", 900 <= rate <= 1100, f"{rate:.1f} Hz")
+
+    # Upstream watchdog: after traffic has flowed, 5 s of silence reboots to gamepad.
+    # Watch the HID report stream stop (MCU reset) without touching the CDC port.
+    live = bytes([0x55, 0xAA, 0x01, 0x02, 0x03, 0x04]) + b"idle-watchdog"
+    sim.ser.write(live)
+    r.check("pre-watchdog marker reaches CDC", read_n(pico.ser, len(live)) == live)
+    t_marker = time.monotonic()
+    last_rt = hid.report_time
+    last_change = t_marker
+    stop_seen = False
+    while time.monotonic() - t_marker < 9.0:
+        time.sleep(0.05)
+        cur = hid.report_time
+        if cur != last_rt:
+            last_rt = cur
+            last_change = time.monotonic()
+        elif time.monotonic() - last_change > 0.4:
+            stop_seen = True
+            break
+    elapsed = last_change - t_marker
+    r.check("idle watchdog reboots ~5 s after last byte",
+            stop_seen and 4.3 <= elapsed <= 7.0, f"stop_seen={stop_seen}, {elapsed:.2f} s")
+
+    pico.close(); hid.close()
+    pico = wait_pico_ready()
+    hid = wait_hid()
+    sim.set_mode("good"); neutral(); settle(500)
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("after passthrough reboot: gamepad CLI + CRSF link restored",
+            st.get("link_active") is True and st.get("proto") == "0.2.0-fork"
+            and 0 <= st.get("last_packet_age_ms", 9999) <= 80, str(st))
+    r.check("after passthrough reboot: HID live and neutral", axes == [0] * 6 and btn == 0,
+            f"{axes}, {btn:#x}")
+
+    # 12b: Betaflight-style two-arg form with a non-default baud rate.
+    sim.set_mode("silent"); settle(200)
+    sim.ser.reset_input_buffer(); pico.ser.reset_input_buffer()
+    reply = pico.cmd("serialpassthrough 0 115200")
+    r.check("serialpassthrough <port> <baud> accepted",
+            reply == "Entering Passthrough mode...", repr(reply))
+    sim.ser.baudrate = 115200
+    settle(120)
+    sim.ser.reset_input_buffer(); pico.ser.reset_input_buffer()
+
+    pat_uc2 = bytes([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]) + b"at-115200-up" + bytes(range(40))
+    sim.ser.write(pat_uc2)
+    got_uc2 = read_n(pico.ser, len(pat_uc2))
+    r.check("115200 UART -> CDC exact", got_uc2 == pat_uc2,
+            f"got {len(got_uc2)}/{len(pat_uc2)}: {got_uc2[:24].hex()}")
+
+    pat_cu2 = bytes([0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]) + b"at-115200-down" + bytes(range(40))
+    pico.ser.write(pat_cu2)
+    got_cu2 = read_n(sim.ser, len(pat_cu2))
+    r.check("115200 CDC -> UART exact", got_cu2 == pat_cu2,
+            f"got {len(got_cu2)}/{len(pat_cu2)}: {got_cu2[:24].hex()}")
+
+    # Exit path: host closes CDC (DTR drop / read error) -> immediate reboot.
+    t0 = time.monotonic()
+    pico.close()
+    pico = wait_pico_ready(timeout=10.0)
+    exit_s = time.monotonic() - t0
+    r.check("closing CDC exits passthrough back to gamepad (<3 s)", exit_s < 3.0, f"{exit_s:.2f} s")
+
+    sim.ser.baudrate = 420000
+    sim.ser.timeout = 0
+    neutral(); settle(300)
+    hid.close()
+    hid = wait_hid()
+    sim.set_mode("good"); settle(500)
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("after DTR exit: normal CRSF + HID restored",
+            st.get("link_active") is True and 0 <= st.get("last_packet_age_ms", 9999) <= 80
+            and axes == [0] * 6 and btn == 0,
+            f"link={st.get('link_active')} age={st.get('last_packet_age_ms')} axes={axes} btn={btn:#x}")
 
     sim.set_mode("good"); neutral()
     sim.close(); hid.close(); pico.close()

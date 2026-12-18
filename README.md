@@ -24,23 +24,26 @@ that runs on the MCU.
 | Config persistence in flash | ✅ | last two 4 KiB sectors, CRC32 record, alternating slots, verify-after-write |
 | CLI: `app get status/channels/map/config`, `app set ...`, `app save/reset/reboot` | ✅ | see protocol below |
 | `dfu` / `bootloader` | ✅ | ROM `reset_to_usb_boot` → `RPI-RP2` |
-| CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 91 checks |
-| `serialpassthrough` (ELRS Configurator) | ⏳ | returns `passthrough_not_yet` |
+| CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 107 checks |
+| `serialpassthrough` raw CDC↔UART bridge | ✅ | text reply + raw bytes, custom baud, 5 s idle watchdog + DTR-drop exit, HID stays at 1 kHz failsafe |
+| ELRS Configurator end-to-end (real receiver) | ⏳ | protocol shape matches upstream; verify with receiver |
 | Smoothing (PT1), profiles, Expo/rates, WS2812 | ⏳ | not ported yet |
 | XInput / VID-PID spoof | ❌ | deliberately not implemented yet |
 
 Latest run on real hardware (RP2040 Pico + CH340 adapter, no receiver):
-**91/91 harness checks**, 15/15 host unit tests, `hid_hz=1000`,
-`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.3 ms`.
+**107/107 harness checks**, 16/16 host unit tests, `hid_hz=1000`,
+`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.3 ms`; passthrough verified
+bidirectionally at 420000 and 115200 baud (65/65 and 60/60 raw bytes exact),
+idle watchdog reboot measured at 5.03 s, CDC-close exit at 0.94 s.
 
 ## Layout
 
 ```
 crsf-core/   #![no_std] hardware-independent logic + tests (runs on host)
-  axis mapping, HID report builder, failsafe, JSON replies, config codec
+  axis mapping, HID report builder, failsafe, JSON replies, CLI parsing, config codec
 firmware/    # embassy-rp firmware (binary crsf-gamepad-rs)
-  USB composite, CRSF task, 1 kHz HID task, CDC CLI, flash config slots
-tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker
+  USB composite, UART task (CRSF / passthrough), 1 kHz HID task, CDC CLI, flash config slots
+tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker; flash.py: UF2 flashing
 ```
 
 Architecture: single core, no dual-core sync, no async mutexes; shared state
@@ -54,7 +57,7 @@ Prerequisites: Rust stable, `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 rustup target add thumbv6m-none-eabi
 cargo install elf2uf2-rs
 
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 15 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 16 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 ```
@@ -66,9 +69,11 @@ the bootloader (no BOOTSEL needed).
 ## Wiring
 
 - USB‑UART adapter **3.3 V TTL** (CP2102/FT232/CH340) at **420000 8N1**:
-  `TX → GP1 (pin 7)`, `GND → GND`. Optional `RX ← GP0 (pin 1)`.
-- CRSF receiver: `TX → GP1`, `GND → GND` (same UART0 RX).
-- Status LED: GP25 (on when link active).
+  `TX → GP1 (pin 7)`, `GND → GND`. Connect `RX ← GP0 (pin 1)` too for full
+  duplex (CDC → receiver direction, required for passthrough/configurator use).
+- CRSF receiver: `TX → GP1`, `GND → GND` (same UART0 RX; receiver is
+  half-duplex on that single wire, as usual).
+- Status LED: GP25 (on when link active; off in failsafe/passthrough).
 
 ## CLI protocol (over CDC, JSON lines)
 
@@ -87,9 +92,26 @@ app reset                                  -> defaults in RAM (not saved until `
 app save                                   -> write config to flash, seq += 1, verified read-back
 app reboot                                 -> system reset (config reloads from flash)
 dfu | bootloader                           -> reboot to USB bootloader (RPI-RP2)
-serialpassthrough <baud>                   -> not implemented yet
+serialpassthrough [baud]                   -> raw CDC <-> UART bridge, default 420000
+serialpassthrough <port> <baud>            -> same, Betaflight CLI style (last token = baud)
 version                                    -> Betaflight-style identification
 ```
+
+### Passthrough mode (`serialpassthrough`)
+
+Replies with the upstream text line `Entering Passthrough mode...`, switches
+UART0 to the requested baud (1200–4 000 000; invalid values return a JSON
+`bad baud` error and stay in CLI), and then bridges bytes transparently in both
+directions (8-bit clean, no line/JSON processing): CDC OUT → UART0 TX, UART0
+RX → CDC IN. CRSF parsing and CLI are suspended; HID keeps its 1 kHz cadence
+and reports failsafe (`[0,0,-32767,0,0,0]`, no buttons) while bypassed.
+
+Exit is automatic, back into gamepad mode at 420000 baud, by MCU reset on:
+- 5 s without any byte after traffic has flowed (upstream watchdog, tested: 5.03 s);
+- host closing CDC / dropping DTR (tested: 0.94 s);
+- USB CDC read/write error.
+
+Config in flash is untouched by passthrough.
 
 Config validation: min < max, values 0..2047, axis/button/channel indices in
 range. Flash record: magic `CRSF`, version 1, seq, 94 bytes total, CRC32;
@@ -108,7 +130,7 @@ python tools\crsf_debug.py --sim COMx      # Pico CDC auto-detected (VID 1209:00
 python tools\crsf_debug.py --selftest      # encoder checks only, no hardware
 ```
 
-Scenarios (91 checks):
+Scenarios (107 checks):
 
 1. Neutral stream: link up, HID ~1000 Hz, device metrics.
 2. Full axis sweep: each of 6 axes 1811 → +32767, 172 → −32767, others 0.
@@ -124,12 +146,15 @@ Scenarios (91 checks):
 11. Config: setters, live HID remap (clamp+invert, button move), JSON
     validation errors, `app save`, `app reboot`, persistence across reboot,
     `app reset` + save defaults + HID default mapping.
+12. Passthrough: bad-baud rejection, `serialpassthrough 420000` reply, exact
+    raw bytes both directions at 420000, failsafe HID at 1 kHz, idle watchdog
+    reboot at ~5 s, gamepad restore; `serialpassthrough 0 115200` exact bytes
+    at 115200; CDC close → reboot → CRSF/HID restored. (Needs both UART wires:
+    adapter TX → GP1 and adapter RX ← GP0.)
 
 ## Next steps
 
-- `serialpassthrough <baud>` (needs a rework of UART/CDC ownership) and
-  ELRS Configurator compatibility check.
-- More config fields: per-axis invert already there; smoothing cutoff,
-  expo/rates, profiles, button modes.
+- Verify `serialpassthrough` against the real ELRS Configurator and a receiver.
+- More config fields: smoothing cutoff, expo/rates, profiles, button modes.
 - Board profiles / pin config, WS2812 status LED.
 - Decide licensing with the upstream author before any public release.

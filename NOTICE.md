@@ -28,6 +28,9 @@ absent; do not add one unilaterally.
 
 - CLI text/JSON protocol used by the companion web app (`app ping`,
   `app get status/channels/map/config`, `app set ...`, `app save`).
+- `serialpassthrough` command shape and text reply (`Entering Passthrough
+  mode...`), its 420000 default baud, and its 5 s idle auto-reboot watchdog,
+  for ELRS/Betaflight configurator workflows.
 - Default AETR axis mapping and CH7..CH16 button mapping.
 - Axis scaling/deadband semantics, including the C++ integer asymmetry
   (center 991, spans 820/819).
