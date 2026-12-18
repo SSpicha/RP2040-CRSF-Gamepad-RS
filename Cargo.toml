@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crsf-core", "firmware"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+debug = 2

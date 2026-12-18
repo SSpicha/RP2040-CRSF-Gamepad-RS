@@ -1,0 +1,33 @@
+[package]
+name = "crsf-gamepad-rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crsf-core = { path = "../crsf-core" }
+
+# async runtime + HAL
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-rp = { version = "0.10", features = ["rp2040", "time-driver", "critical-section-impl"] }
+embassy-time = "0.5"
+embassy-sync = "0.8"
+embassy-futures = "0.1"
+
+# USB: composite CDC-ACM + HID on one device
+embassy-usb = "0.6"
+
+# protocol + helpers
+crsf = "2.0.1"
+heapless = "0.9"
+embedded-io-async = "0.7"
+static_cell = "2"
+
+# thumbv6m has no CAS instructions; this makes atomics work via critical sections
+portable-atomic = { version = "1.5", features = ["critical-section"] }
+
+# cortex-m plumbing
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }

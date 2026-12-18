@@ -1,0 +1,36 @@
+# NOTICE — independent fork
+
+This repository is an **independent Rust fork** of:
+
+- https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad
+
+It is not a new upstream version and does not claim to be endorsed by the
+upstream author.
+
+## Licensing status (read before publishing)
+
+At the time this fork was created, the upstream repository had **no LICENSE
+file**, which under default copyright means "all rights reserved". This fork
+reuses the upstream protocol/CLI shape, default mappings and behaviour, so it
+is a derivative work and **must not be redistributed publicly** until one of
+the following is true:
+
+1. the upstream author grants a license (MIT/Apache-2.0/GPL-3.0) — ideally by
+   adding a LICENSE file upstream, or
+2. the reused logic is reimplemented from the CRSF specification and the
+   public companion-app protocol only, without copying upstream code, or
+3. the upstream author gives explicit written permission.
+
+Until then treat this fork as private/experimental. `LICENSE` is intentionally
+absent; do not add one unilaterally.
+
+## Upstream behaviour kept for compatibility
+
+- CLI text/JSON protocol used by the companion web app (`app ping`,
+  `app get status/channels/map/config`, `app set ...`, `app save`).
+- Default AETR axis mapping and CH7..CH16 button mapping.
+- Axis scaling/deadband semantics, including the C++ integer asymmetry
+  (center 991, spans 820/819).
+
+The Rust implementation itself is new code: embassy async tasks, `crsf` crate
+parsing, a CRC32-protected flash config record and a host-side test harness.

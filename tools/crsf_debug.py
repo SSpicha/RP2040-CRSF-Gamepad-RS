@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""CRSF-over-USB-UART debug harness for the rust-spike firmware.
+
+The harness plays the role of a CRSF receiver/transmitter chain:
+  * sends RcChannelsPacked frames (or noise / bad CRC / silence) to the Pico
+    over a 3.3V USB-UART adapter at 420000 8N1 (adapter TX -> Pico GP1);
+  * reads the real 16-byte HID input reports Windows receives from the Pico
+    (via hid.dll, report ID 0 is stripped);
+  * queries the Pico CLI over CDC-ACM (`app get status`, etc.) and asserts.
+
+Usage:
+  python crsf_debug.py --sim COMn           # auto-detects the Pico CDC port
+  python crsf_debug.py --sim COMn --pico COMy
+  python crsf_debug.py --selftest
+"""
+import argparse
+import ctypes
+import json
+import struct
+import sys
+import time
+import threading
+
+# ---------------------------------------------------------------------------
+# CRSF protocol encoding (matches crsf 2.0.1: CRC_8_DVB_S2 over type+payload)
+# ---------------------------------------------------------------------------
+
+CRSF_MIN, CRSF_MAX, CRSF_CENTER = 172, 1811, 992
+DEADBAND = 4
+BUTTON_TH = 1500
+BUTTON_CH = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7, 8, 9, 10, 11]
+ADDR_CONTROLLER = 0xC8
+TYPE_RC_CHANNELS_PACKED = 0x16
+
+
+def crc8(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0xD5) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def pack_channels(chs) -> bytes:
+    """16 x 11-bit little-endian bit stream -> 22 bytes (LSB-first, as crsf crate)."""
+    out = bytearray(22)
+    bit = 0
+    for i in range(16):
+        val = int(chs[i]) & 0x7FF
+        for b in range(11):
+            if val & (1 << b):
+                pos = bit + b
+                out[pos >> 3] |= 1 << (pos & 7)
+        bit += 11
+    return bytes(out)
+
+
+def unpack_channels(payload: bytes):
+    ch = []
+    for i in range(16):
+        v = 0
+        for b in range(11):
+            pos = 11 * i + b
+            if payload[pos >> 3] & (1 << (pos & 7)):
+                v |= 1 << b
+        ch.append(v)
+    return ch
+
+
+def rc_frame(chs, addr=ADDR_CONTROLLER) -> bytes:
+    body = bytes([TYPE_RC_CHANNELS_PACKED]) + pack_channels(chs)
+    length = len(body) + 1  # type + payload + crc
+    assert length == 24
+    return bytes([addr, length]) + body + bytes([crc8(body)])
+
+
+# Mirror of crsf-core::map_axis / build_report for expectations
+def expected_axis(raw, mn=CRSF_MIN, mx=CRSF_MAX, invert=False):
+    raw = max(mn, min(mx, raw))
+    center = (mn + mx) // 2
+    if abs(raw - center) < DEADBAND:
+        v = 0
+    elif raw >= center:
+        v = (raw - center) * 32767 // (mx - center)
+    else:
+        v = -((center - raw) * 32767 // (center - mn))
+    v = max(-32767, min(32767, v))
+    return -v if invert else v
+
+
+def expected_report(chs, active=True):
+    if not active:
+        return ([0, 0, -32767, 0, 0, 0], 0)
+    axes = [expected_axis(chs[i]) for i in range(6)]
+    btn = 0
+    for i, c in enumerate(BUTTON_CH):
+        if chs[c] > BUTTON_TH:
+            btn |= 1 << i
+    return (axes, btn)
+
+
+# ---------------------------------------------------------------------------
+# Pico HID reader (Windows, hid.dll + kernel32)
+# ---------------------------------------------------------------------------
+
+GUID_HID_DEVICE = "{4d1e55b2-f16f-11cf-88cb-001111000030}"
+
+
+def find_hid_path(vid=0x1209, pid=0x0001, mi=2):
+    import winreg
+    key_path = r"SYSTEM\CurrentControlSet\Control\DeviceClasses" + "\\" + GUID_HID_DEVICE
+    needle = f"vid_{vid:04x}&pid_{pid:04x}&mi_{mi:02d}"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as k:
+        for i in range(winreg.QueryInfoKey(k)[0]):
+            name = winreg.EnumKey(k, i)
+            if needle in name.lower():
+                return "\\\\?\\" + name[4:].lower()
+    return None
+
+
+class HidReader:
+    def __init__(self, vid=0x1209, pid=0x0001, mi=2):
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k32.CreateFileW.restype = ctypes.c_void_p
+        self.k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        self.k32.ReadFile.restype = ctypes.c_int
+        self.k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                                      ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        self.k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        path = find_hid_path(vid, pid, mi)
+        if not path:
+            raise RuntimeError(f"HID device vid={vid:04x} pid={pid:04x} mi={mi} not found")
+        self.path = path
+        h = self.k32.CreateFileW(path, 0x80000000, 3, None, 3, 0, None)
+        if h in (None, ctypes.c_void_p(-1).value, 0xFFFFFFFFFFFFFFFF):
+            raise RuntimeError(f"CreateFile failed: {ctypes.get_last_error()} ({path})")
+        self.h = h
+        self.lock = threading.Lock()
+        self.report = None
+        self.report_time = 0.0
+        self.count = 0
+        self.times = []
+        self.stop = False
+        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread.start()
+
+    def _reader(self):
+        buf = ctypes.create_string_buffer(64)
+        read = ctypes.c_uint32()
+        while not self.stop:
+            ok = self.k32.ReadFile(self.h, buf, 17, ctypes.byref(read), None)
+            if not ok:
+                break
+            now = time.monotonic()
+            raw = buf.raw[:read.value]
+            with self.lock:
+                self.report = raw
+                self.report_time = now
+                self.count += 1
+                self.times.append(now)
+                if len(self.times) > 4000:
+                    del self.times[:2000]
+
+    def decode(self, raw=None):
+        with self.lock:
+            raw = self.report if raw is None else raw
+        if raw is None or len(raw) < 17:
+            raise RuntimeError(f"no/short HID report: {raw!r}")
+        payload = raw[1:17]  # strip report ID 0
+        axes = list(struct.unpack("<6h", payload[:12]))
+        buttons = struct.unpack("<I", payload[12:16])[0]
+        return axes, buttons
+
+    def latest(self):
+        with self.lock:
+            return self.report, self.report_time
+
+    def wait_newer(self, since, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw, t = self.latest()
+            if t > since:
+                return self.decode(raw), t
+            time.sleep(0.002)
+        raise TimeoutError("HID report did not update")
+
+    def rate_hz(self, window=1.0):
+        now = time.monotonic()
+        with self.lock:
+            ts = [t for t in self.times if now - t <= window]
+        if len(ts) < 2:
+            return 0.0
+        return (len(ts) - 1) / (ts[-1] - ts[0])
+
+    def close(self):
+        self.stop = True
+        try:
+            self.k32.CloseHandle(self.h)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Pico CDC CLI
+# ---------------------------------------------------------------------------
+
+class PicoCli:
+    def __init__(self, port=None):
+        import serial
+        from serial.tools import list_ports
+        if port is None:
+            for p in list_ports.comports():
+                if p.vid == 0x1209 and p.pid == 0x0001:
+                    port = p.device
+                    break
+        if port is None:
+            raise RuntimeError("Pico CDC port (VID 1209:0001) not found")
+        self.port = port
+        self.ser = serial.Serial(port, 115200, timeout=0.05)
+        # The CDC interface shares the USB device with HID; after a reset the
+        # first write may be eaten, so retry one ping.
+        for _ in range(3):
+            try:
+                if self.ping():
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+    def _readline(self, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        out = b""
+        while time.monotonic() < deadline:
+            line = self.ser.readline()
+            if line:
+                out += line
+                if out.endswith(b"\n"):
+                    break
+        return out.decode("utf-8", "replace").strip()
+
+    def cmd(self, text: str, timeout=1.0):
+        self.ser.reset_input_buffer()
+        self.ser.write((text + "\n").encode())
+        return self._readline(timeout)
+
+    def json(self, text: str, timeout=1.0):
+        for _ in range(2):
+            line = self.cmd(text, timeout)
+            for candidate in [line] + line.splitlines():
+                candidate = candidate.strip()
+                if candidate.startswith("{"):
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        pass
+            time.sleep(0.05)
+        raise RuntimeError(f"no JSON reply to {text!r}: {line!r}")
+
+    def ping(self):
+        return self.json("app ping", 1.0).get("type") == "pong"
+
+    def close(self):
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# CRSF simulator thread
+# ---------------------------------------------------------------------------
+
+class Sim:
+    def __init__(self, port, rate_hz=150.0):
+        import serial
+        self.ser = serial.Serial(port, 420000, bytesize=8, parity="N", stopbits=1, timeout=0)
+        self.lock = threading.Lock()
+        self.ch = [CRSF_CENTER] * 16
+        self.mode = "good"   # good | badcrc | silent | noisy_good
+        self.rate_hz = rate_hz
+        self.frames = 0
+        self.stop = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def set_channels(self, ch):
+        with self.lock:
+            self.ch = list(ch)
+
+    def set_channel(self, idx, val):
+        with self.lock:
+            self.ch[idx] = val
+
+    def set_mode(self, mode):
+        with self.lock:
+            self.mode = mode
+
+    def set_rate(self, hz):
+        with self.lock:
+            self.rate_hz = hz
+
+    def _run(self):
+        nxt = time.monotonic()
+        while not self.stop:
+            with self.lock:
+                rate = self.rate_hz
+                mode = self.mode
+                ch = list(self.ch)
+            period = 1.0 / rate
+            now = time.monotonic()
+            if now < nxt:
+                time.sleep(min(nxt - now, 0.002))
+                continue
+            nxt += period
+            if nxt < now:
+                nxt = now + period
+            if mode == "silent":
+                continue
+            frame = rc_frame(ch)
+            if mode == "badcrc":
+                frame = frame[:-1] + bytes([frame[-1] ^ 0x5A])
+            elif mode == "noisy_good":
+                frame = bytes([0x00, 0xFF, 0xC8, 0xFF, 0x12]) + frame
+            try:
+                self.ser.write(frame)
+            except Exception:
+                pass
+            self.frames += 1
+
+    def close(self):
+        self.stop = True
+        time.sleep(0.05)
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Assertions
+# ---------------------------------------------------------------------------
+
+class Results:
+    def __init__(self):
+        self.rows = []
+
+    def check(self, name, ok, detail=""):
+        self.rows.append((name, bool(ok), detail))
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f"  -- {detail}" if detail else ""))
+        return ok
+
+    def summary(self):
+        passed = sum(1 for _, ok, _ in self.rows if ok)
+        print(f"\n{passed}/{len(self.rows)} checks passed")
+        return passed == len(self.rows)
+
+
+def wait_pico_ready(timeout=20.0):
+    """Wait for the CDC port to disappear/reappear after a reboot and answer."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            p = PicoCli(None)
+            if p.ping():
+                return p
+            p.close()
+        except Exception as e:  # port not there yet / reset in progress
+            last = e
+        time.sleep(0.3)
+    raise RuntimeError(f"Pico CDC did not come back: {last}")
+
+
+def wait_hid(timeout=20.0):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            h = HidReader()
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 2.0:
+                raw, _ = h.latest()
+                if raw:
+                    return h
+                time.sleep(0.05)
+            h.close()
+        except Exception as e:
+            last = e
+        time.sleep(0.2)
+    raise RuntimeError(f"HID device did not come back: {last}")
+
+
+def run_tests(sim_port, pico_port, selftest_only=False):
+    r = Results()
+
+    # --- pure encoder self-tests ---
+    if selftest_only:
+        r.check("crc8 zero-payload vector == 239", crc8(bytes([0x16]) + bytes(22)) == 239)
+        chs = [0, 172, 992, 1811, 2047, 1234] + [i * 37 & 0x7FF for i in range(10)]
+        r.check("pack/unpack roundtrip", unpack_channels(pack_channels(chs)) == chs)
+        r.check("packed payload is 22 bytes", len(pack_channels(chs)) == 22)
+        f = rc_frame(chs)
+        r.check("frame is 26 bytes, addr C8, len 24, type 16",
+                len(f) == 26 and f[0] == 0xC8 and f[1] == 24 and f[2] == 0x16)
+        r.check("frame crc valid", crc8(f[2:25]) == f[25])
+        r.check("expected_axis matches C++ semantics",
+                expected_axis(994) == 0 and expected_axis(995) == 159
+                and expected_axis(1811) == 32767 and expected_axis(172) == -32767
+                and expected_axis(1401) == 16383 and expected_axis(581) == -16403)
+        return r.summary()
+
+    pico = PicoCli(pico_port)
+    hid = HidReader()
+    sim = Sim(sim_port)
+    print(f"pico CDC: {pico.port}, hid: {hid.path.split('#')[1]}, sim: {sim_port} @ 420000")
+
+    def neutral():
+        sim.set_channels([CRSF_CENTER] * 16)
+
+    def settle(ms=180):
+        time.sleep(ms / 1000.0)
+
+    # ---------------------------------------------------------------- 1
+    print("\n== 1. neutral stream: link up, 1 kHz HID ==")
+    neutral(); sim.set_rate(150); sim.set_mode("good")
+    settle(500)
+    st = pico.json("app get status")
+    m = pico.json("app get map")  # keep CLI busy during a stream as well
+    r.check("status link_active", st.get("link_active") is True, str(st))
+    r.check("last_packet_age_ms small", 0 <= st.get("last_packet_age_ms", 9999) <= 50,
+            f"{st.get('last_packet_age_ms')} ms")
+    p1 = st.get("packets", 0)
+    r.check("packets counted", p1 > 20, f"packets={p1}")
+    r.check("map JSON valid", m.get("type") == "map" and len(m.get("axes", [])) == 6
+            and len(m.get("buttons", [])) == 16)
+    settle(400)
+    st2 = pico.json("app get status")
+    r.check("packets keep increasing", st2.get("packets", 0) > p1, f"{p1} -> {st2.get('packets')}")
+    axes, buttons = hid.decode()
+    r.check("HID neutral axes all 0", axes == [0] * 6, str(axes))
+    r.check("HID neutral buttons 0", buttons == 0, hex(buttons))
+    rate = hid.rate_hz(1.0)
+    r.check("HID host rate ~1000 Hz", 930 <= rate <= 1070, f"{rate:.1f} Hz")
+    r.check("device hid_hz = 1000", 950 <= st2.get("hid_hz", 0) <= 1050, str(st2.get("hid_hz")))
+    r.check("device missed ticks 0", st2.get("hid_missed_ticks", 99) == 0, str(st2.get("hid_missed_ticks")))
+    r.check("device jitter_max < 1500 us", st2.get("hid_jitter_max_us", 99999) < 1500,
+            f"{st2.get('hid_jitter_max_us')} us")
+
+    # ---------------------------------------------------------------- 2
+    print("\n== 2. axis mapping: full sweep on every axis ==")
+    for axis in range(6):
+        for raw, sign in ((1811, 1), (172, -1)):
+            since = time.monotonic()
+            neutral(); sim.set_channel(axis, raw)
+            settle(120)
+            axes, buttons = hid.decode()
+            exp = [0] * 6
+            exp[axis] = sign * 32767
+            r.check(f"ch{axis} raw={raw} -> axis{axis}={sign*32767}", axes == exp and buttons == 0,
+                    f"got {axes}")
+    neutral(); settle(150)
+
+    # ---------------------------------------------------------------- 3
+    print("\n== 3. deadband / scaling parity ==")
+    for raw, exp in ((991, 0), (992, 0), (988, 0), (994, 0), (995, 159), (1401, 16383),
+                     (987, -160), (581, -16403), (0, -32767), (2047, 32767)):
+        neutral(); sim.set_channel(0, raw)
+        settle(120)
+        axes, _ = hid.decode()
+        r.check(f"raw={raw} -> X={exp}", axes[0] == exp, f"got {axes[0]}")
+
+    # ---------------------------------------------------------------- 4
+    print("\n== 4. buttons: threshold and duplicated CH7..CH12 ==")
+    cases = [
+        ("none at threshold 1500", {6: 1500}, 0),
+        ("CH7=1501 -> bits 0,10", {6: 1501}, (1 << 0) | (1 << 10)),
+        ("CH8=1800 -> bits 1,11", {7: 1800}, (1 << 1) | (1 << 11)),
+        ("CH9=1800 -> bits 2,12", {8: 1800}, (1 << 2) | (1 << 12)),
+        ("CH10=1800 -> bits 3,13", {9: 1800}, (1 << 3) | (1 << 13)),
+        ("CH11=1800 -> bits 4,14", {10: 1800}, (1 << 4) | (1 << 14)),
+        ("CH12=1800 -> bits 5,15", {11: 1800}, (1 << 5) | (1 << 15)),
+        ("CH13=1800 -> bit 6 only", {12: 1800}, 1 << 6),
+        ("CH14=1800 -> bit 7 only", {13: 1800}, 1 << 7),
+        ("CH15=1800 -> bit 8 only", {14: 1800}, 1 << 8),
+        ("CH16=1800 -> bit 9 only", {15: 1800}, 1 << 9),
+        ("all sticks high; gas low is not a button", None, 0),
+    ]
+    for name, chs, exp_btn in cases:
+        neutral(); settle(100)
+        if chs is None:
+            ch = [CRSF_CENTER] * 16; ch[2] = 172
+            for i in range(6, 16):
+                ch[i] = CRSF_CENTER
+            ch[2] = 172
+            sim.set_channels(ch)
+        else:
+            for k, v in chs.items():
+                sim.set_channel(k, v)
+        settle(130)
+        axes, btn = hid.decode()
+        r.check(name, btn == exp_btn, f"got {btn:#06x}, axes={axes}")
+
+    # ---------------------------------------------------------------- 5
+    print("\n== 5. raw channels telemetry (app get channels) ==")
+    pat = [300 + i * 100 for i in range(16)]
+    sim.set_channels(pat); settle(200)
+    try:
+        chn = pico.json("app get channels")
+        r.check("app get channels echoes 16 raw values", chn.get("channels") == pat,
+                f"got {chn.get('channels')}")
+        r.check("channels reply has no missing tail", str(chn).rstrip().endswith("}"))
+    except Exception as e:
+        r.check("app get channels echoes 16 raw values", False, str(e))
+    neutral(); settle(150)
+
+    # ---------------------------------------------------------------- 6
+    print("\n== 6. bad CRC frames are rejected ==")
+    sim.set_mode("badcrc"); settle(120)
+    b0 = pico.json("app get status").get("packets", 0)
+    settle(320)
+    st = pico.json("app get status")
+    r.check("packets do not grow on bad CRC", st.get("packets", 0) == b0,
+            f"{b0} -> {st.get('packets')}")
+    settle(400)  # total > 500 ms since last good frame
+    st = pico.json("app get status")
+    r.check("link_active false after >500 ms bad CRC", st.get("link_active") is False, str(st))
+    r.check("last_packet_age_ms >= 500", st.get("last_packet_age_ms", 0) >= 500,
+            f"{st.get('last_packet_age_ms')} ms")
+    axes, btn = hid.decode()
+    r.check("HID failsafe while bad CRC", axes == [0, 0, -32767, 0, 0, 0] and btn == 0, str(axes))
+    since = time.monotonic()
+    sim.set_mode("good"); settle(180)
+    st = pico.json("app get status")
+    r.check("recovery: link_active true again", st.get("link_active") is True, str(st))
+    r.check("recovery: packets grow", st.get("packets", 0) > b0, f"{st.get('packets')}")
+    axes, btn = hid.decode()
+    r.check("recovery: HID neutral", axes == [0] * 6 and btn == 0, str(axes))
+
+    # ---------------------------------------------------------------- 7
+    print("\n== 7. failsafe after silence, recovery on resume ==")
+    sim.set_channel(0, 1811); sim.set_channel(2, 1811); settle(150)
+    axes, _ = hid.decode()
+    r.check("before silence X=32767, Z=32767", axes[0] == 32767 and axes[2] == 32767, str(axes))
+    sim.set_mode("silent")
+    settle(250)
+    axes, _ = hid.decode()
+    r.check("at ~250 ms silence link still active", axes[0] == 32767 and axes[2] == 32767, str(axes))
+    settle(400)  # total > 500 ms
+    st = pico.json("app get status")
+    r.check("status link_active false in failsafe", st.get("link_active") is False,
+            f"packets={st.get('packets')} age={st.get('last_packet_age_ms')}ms")
+    axes, btn = hid.decode()
+    r.check("HID failsafe [0,0,-32767,0,0,0], buttons 0",
+            axes == [0, 0, -32767, 0, 0, 0] and btn == 0, f"got {axes}, btn={btn}")
+    since = time.monotonic()
+    sim.set_mode("good"); settle(200)
+    st = pico.json("app get status")
+    axes, _ = hid.decode()
+    r.check("resume: link_active true", st.get("link_active") is True, "")
+    r.check("resume: X=32767, Z=32767 back", axes[0] == 32767 and axes[2] == 32767, str(axes))
+    neutral(); settle(150)
+
+    # ---------------------------------------------------------------- 8
+    print("\n== 8. garbage/noise before frames: resync ==")
+    sim.set_mode("noisy_good"); settle(400)
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("noisy stream: link_active true", st.get("link_active") is True, str(st))
+    r.check("noisy stream: HID neutral", axes == [0] * 6 and btn == 0, str(axes))
+    r.check("noisy stream: packets counted", st.get("packets", 0) > 10, str(st.get("packets")))
+    sim.set_mode("good")
+
+    # ---------------------------------------------------------------- 9
+    print("\n== 9. stream rate independence (50 Hz and 250 Hz) ==")
+    for hz in (50, 250):
+        neutral(); sim.set_rate(hz); settle(700)
+        st = pico.json("app get status")
+        r.check(f"{hz} Hz stream keeps link active", st.get("link_active") is True, str(st))
+    sim.set_rate(150); settle(150)
+
+    # ---------------------------------------------------------------- 10
+    print("\n== 10. final CLI sanity + HID rate ==")
+    r.check("app ping still works", pico.ping())
+    proto = pico.json("app get proto")
+    r.check("proto version is fork 0.2.0-fork", proto.get("version") == "0.2.0-fork", str(proto))
+    st = pico.json("app get status")
+    rate = hid.rate_hz(1.0)
+    r.check("HID rate still ~1000 Hz after all tests", 930 <= rate <= 1070, f"{rate:.1f} Hz")
+    r.check("device missed ticks 0 at end", st.get("hid_missed_ticks", 99) == 0,
+            str(st.get("hid_missed_ticks")))
+    r.check("device hid_hz at end", 950 <= st.get("hid_hz", 0) <= 1050, str(st.get("hid_hz")))
+
+    # ---------------------------------------------------------------- 11
+    print("\n== 11. config: set / live mapping / save / reboot persistence / reset ==")
+    neutral(); sim.set_mode("good"); settle(150)
+    cfg0 = pico.json("app get config")
+    r.check("default config shape",
+            cfg0.get("type") == "config" and len(cfg0.get("axes", [])) == 6
+            and len(cfg0.get("buttons", [])) == 16 and cfg0["axes"][0]["max"] == 1811
+            and cfg0.get("deadband") == 4 and cfg0["buttons"][0]["ch"] == 6,
+            f"seq={cfg0.get('seq')} axis0={cfg0.get('axes', [{}])[0]} db={cfg0.get('deadband')}")
+    seq0 = cfg0.get("seq", 0)
+
+    for c in ("app set axis 0 max 1500", "app set axis 0 invert 1", "app set deadband 10",
+              "app set button 0 ch 9", "app set button 0 th 1600"):
+        rep = pico.json(c)
+        r.check(f"setter accepted: {c}", rep.get("type") == "ok", str(rep))
+    cfg1 = pico.json("app get config")
+    a0 = cfg1.get("axes", [{}])[0]
+    b0 = cfg1.get("buttons", [{}])[0]
+    r.check("config reflects setters",
+            a0.get("max") == 1500 and a0.get("invert") is True and cfg1.get("deadband") == 10
+            and b0.get("ch") == 9 and b0.get("th") == 1600, str(cfg1))
+    r.check("map json reflects setters", pico.json("app get map").get("axes", [{}])[0].get("max") == 1500)
+
+    bad = pico.json("app set axis 0 min 1600")  # min >= max 1500
+    r.check("invalid min>=max rejected", bad.get("type") == "error", str(bad))
+    bad = pico.json("app set axis 9 max 1000")
+    r.check("invalid axis index rejected", bad.get("type") == "error", str(bad))
+    bad = pico.json("app set button 99 ch 3")
+    r.check("invalid button index rejected", bad.get("type") == "error", str(bad))
+
+    # live HID mapping: ch0=1811 clamps to 1500 -> +32767 -> inverted -> -32767; CH10 (idx 9) -> button 0
+    neutral(); sim.set_channel(0, 1811); sim.set_channel(9, 1700); settle(180)
+    axes, btn = hid.decode()
+    r.check("live config: ch0 1811 -> X=-32767 (clamp+invert)", axes[0] == -32767, str(axes))
+    r.check("live config: button0 moved to CH10 (idx 9)", btn == 0x2009, f"{btn:#06x}")
+    neutral(); settle(150)
+
+    saved = pico.json("app save")
+    r.check("app save ok, seq increments by 1",
+            saved.get("saved") is True and saved.get("seq") == seq0 + 1, str(saved))
+
+    print("-- rebooting Pico (app reboot) --")
+    pico.cmd("app reboot")
+    pico.close(); hid.close()
+    time.sleep(0.6)
+    pico = wait_pico_ready()
+    hid = wait_hid()
+    sim.set_mode("good"); neutral(); settle(500)
+
+    cfg2 = pico.json("app get config")
+    a0 = cfg2.get("axes", [{}])[0]
+    b0 = cfg2.get("buttons", [{}])[0]
+    r.check("config persisted across reboot",
+            a0.get("max") == 1500 and a0.get("invert") is True and cfg2.get("deadband") == 10
+            and b0.get("ch") == 9 and b0.get("th") == 1600, f"{a0}, {b0}, db={cfg2.get('deadband')}")
+    r.check("seq persisted across reboot", cfg2.get("seq") == saved.get("seq"),
+            f"{cfg2.get('seq')} vs {saved.get('seq')}")
+
+    sim.set_channel(0, 1811); sim.set_channel(9, 1700); settle(250)
+    axes, btn = hid.decode()
+    r.check("HID after reboot uses saved config",
+            axes[0] == -32767 and btn == 0x2009, f"axes={axes}, btn={btn:#06x}")
+    neutral(); settle(150)
+
+    rst = pico.json("app reset")
+    r.check("app reset ok", rst.get("type") == "ok", str(rst))
+    saved2 = pico.json("app save")
+    r.check("saving defaults after reset ok, seq increments",
+            saved2.get("saved") is True and saved2.get("seq") == saved.get("seq") + 1, str(saved2))
+    cfg3 = pico.json("app get config")
+    a0 = cfg3.get("axes", [{}])[0]
+    b0 = cfg3.get("buttons", [{}])[0]
+    r.check("reset restores defaults in RAM",
+            a0.get("max") == 1811 and a0.get("invert") is False and cfg3.get("deadband") == 4
+            and b0.get("ch") == 6 and b0.get("th") == 1500, str(a0))
+
+    sim.set_channel(0, 1811); settle(220)
+    axes, btn = hid.decode()
+    r.check("HID default mapping after reset (X=32767)", axes[0] == 32767 and btn == 0,
+            f"axes={axes}, btn={btn:#06x}")
+    neutral(); settle(150)
+
+    sim.set_mode("good"); neutral()
+    sim.close(); hid.close(); pico.close()
+    return r.summary()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sim", help="COM port of the USB-UART adapter (420000 8N1, TX->GP1)")
+    ap.add_argument("--pico", help="COM port of the Pico CDC (auto-detected if omitted)")
+    ap.add_argument("--selftest", action="store_true", help="only test encoder on host")
+    args = ap.parse_args()
+    if args.selftest:
+        ok = run_tests(None, None, selftest_only=True)
+    else:
+        if not args.sim:
+            ap.error("--sim COMx is required (or use --selftest)")
+        ok = run_tests(args.sim, args.pico)
+    sys.exit(0 if ok else 1)

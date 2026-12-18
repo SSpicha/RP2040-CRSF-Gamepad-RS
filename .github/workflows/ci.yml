@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests on the host (same code that runs on RP2040)
+        run: cargo test -p crsf-core --target x86_64-unknown-linux-gnu
+      - name: CRSF frame encoder self-test (no hardware)
+        run: python3 tools/crsf_debug.py --selftest
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv6m-none-eabi
+      - name: Build RP2040 firmware
+        run: cargo build --release -p crsf-gamepad-rs
