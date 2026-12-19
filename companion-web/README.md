@@ -77,7 +77,7 @@ npm run preview        # serve the production build locally
 ```
 
 `npm run build` inlines JavaScript and CSS into one self-contained
-`dist/index.html` (`vite-plugin-singlefile`), ~181 kB (58 kB gzip).
+`dist/index.html` (`vite-plugin-singlefile`), ~182 kB (59 kB gzip).
 A copy of the latest build is kept at `companion-app.html` for opening
 directly. The README screenshot (`../docs/images/companion-web.png`) is a
 headless Chromium capture of `dist/index.html?demo=1` at 1440 px width,
