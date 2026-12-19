@@ -1,0 +1,156 @@
+# Testing and verification
+
+## Host unit tests (`crsf-core`)
+
+```powershell
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 36 tests
+```
+
+The `no_std` logic crate is tested on the host: CRSF framing/CRC and
+`LinkStatistics` decoding, axis mapping/deadband/invert, HID report building
+and buttons, failsafe, PT1 smoothing, config codec v1/v2 round-trip and
+validation, JSON status/config/map formatting, `link_quality_pct` formulas,
+`app set map` parsing, passthrough baud parsing and LED patterns.
+
+## Companion web tests (`companion-web/`)
+
+```powershell
+cd companion-web
+npm ci
+npm test              # 17 Node tests (node --test, TypeScript type stripping)
+npm run build         # tsc -b + vite build -> dist/index.html (single file)
+```
+
+- `tests/protocol.test.ts` — axis order, default/custom map payload,
+  validation rules, clone helpers, fork protocol detection, settings ranges,
+  cutoff/uptime formatting, tone helpers, demo frames.
+- `tests/serialService.test.ts` — newline-delimited JSON parsing, split
+  chunks, `# ` prompt stripping, plain text lines, parse errors,
+  `sendAndWait` matching/timeout/disconnect, `onClosed`, stale watchdog.
+
+The built single-file page was checked in Chromium: demo mode renders all
+panels (17 telemetry cards, 16 channel bars, gamepad preview, mapping editor,
+console) with no console errors, and `npm audit` reports 0 vulnerabilities.
+
+## Hardware simulator harness (`tools/crsf_debug.py`)
+
+`tools/crsf_debug.py` plays the CRSF transmitter: it builds real
+`RcChannelsPacked` frames (CRC8 DVB-S2 over type + payload, 11-bit LSB-first
+packing) and `LinkStatistics` (0x14) frames, sends them over a USB-UART
+adapter, reads Windows HID input reports via `hid.dll` and queries the Pico
+CLI. The simulator paces frames with `time.perf_counter()` (on Windows
+`time.monotonic()` is 15.6 ms `GetTickCount64`, which capped the stream at
+~64 Hz).
+
+Requirements: RP2040 running the fork (CDC port auto-detected by VID
+`1209:0001`) and a 3.3 V USB-UART adapter at 420000 8N1, adapter TX → GP1;
+for passthrough scenarios also adapter RX ← GP0. Do not drive GP1 from the
+adapter and a real receiver at the same time.
+
+```powershell
+python tools\crsf_debug.py --sim COMx      # full hardware run (182 checks)
+python tools\crsf_debug.py --selftest      # encoder checks only, no hardware
+```
+
+Scenarios:
+
+1. Neutral stream: link up, HID ~1000 Hz, device metrics.
+2. Full axis sweep: each of 6 axes 1811 → +32767, 172 → −32767, others 0.
+3. Deadband/scaling parity: 994→0, 995→159, 988→0, 987→−160, 1401→16383,
+   581→−16403, 0/2047 clamp → ∓32767.
+4. Buttons: threshold >1500, CH7..CH16 and CH7..CH12 duplication.
+5. `app get channels` raw echo.
+6. Bad CRC: frames ignored, failsafe after >500 ms, recovery on good stream.
+7. Silence: failsafe at 500 ms, recovery on resume.
+8. Garbage/noise prefix before valid frames: parser resyncs.
+9. Stream rates 50 Hz and 250 Hz.
+10. CLI sanity + HID rate after the whole run.
+11. Config: setters, live HID remap (clamp+invert, button move), JSON
+    validation errors, `app save`, `app reboot`, persistence across reboot,
+    `app reset` + save defaults + HID default mapping.
+12. Passthrough: bad-baud rejection, `serialpassthrough 420000` reply, exact
+    raw bytes both directions at 420000, failsafe HID at 1 kHz, idle watchdog
+    reboot at ~5 s, gamepad restore; `serialpassthrough 0 115200` exact bytes
+    at 115200; CDC close → reboot → CRSF/HID restored.
+13. PT1 smoothing: default config/status fields (off, 50 Hz), invalid
+    smoothing/cutoff rejection, legacy `set smoothing on` / `set cutoff 5`
+    text replies, step response (many intermediate HID values, monotonic,
+    settles at full scale, both directions), `app save` + `app reboot`
+    persistence, live disable → instant step, `app reset` defaults.
+14. Extended status + RF stats + telemetry stream: all 24 upstream keys plus
+    fork metrics, `mode`/`uptime_ms`/packet rate/loop/process/transport
+    values, `LinkStatistics` parsing and live updates, `link_quality_pct` from
+    RF LQ, stale RF stats after 2 s (age 0, rate-based fallback),
+    `app sub telemetry 100` ack + immediate pushes with raw `channels` at
+    ~100 ms cadence, `app unsub` ack and silence afterwards, interval clamping
+    50..2000 ms, CLI still responsive.
+15. Upstream CLI compat: `get serialrx_provider` → `serialrx_provider = CRSF`,
+    other `get` → `OK`; `app set axis 0 3` ack + auto-save (calibration
+    untouched) while fork-native `app set axis 1 ch 2` still replies
+    `{"type":"ok"}` without saving; `app set button 0 4 1600` ack; upstream
+    error messages; 549-char `app set map` payload → ack, exact map, live HID
+    remap, auto-save, seq +1, keeps deadband/smoothing; invalid maps rejected
+    (`min >= max`, calibration > 2047, threshold outside 900..1900, malformed
+    JSON) without changing saved config; `app set defaults` ack + auto-save,
+    restores mapping/buttons/thresholds and keeps calibration/deadband/smoothing.
+16. `exit` → `Rebooting...` + reboot; auto-saved map/calibration/defaults
+    persist across the reboot and HID uses them after recovery; cleanup
+    `app reset` + `app save` leaves factory defaults saved.
+
+### Latest verified results
+
+RP2040 Pico + CH340 adapter (no receiver), firmware `firmware.uf2` 203,264 B,
+SHA256 `5F9BB953…`:
+
+- **182/182** harness checks, **36/36** host unit tests, `hid_hz=1000`,
+  `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming
+  (a single ~20 ms stall appears only in the 1 s window that contains a
+  blocking flash sector erase on `app save` or an auto-saving command).
+- PT1 smoothing at 5 Hz yields 16 distinct intermediate HID values per 200 ms
+  step (`0 → 3813 → 13400 → 19405 → … → 32766`), monotonic in both directions,
+  persists across `app save`/`app reboot`, and disabling it makes the next
+  step instant.
+- v1→v2 flash migration was verified on the first boot (v1 record seq 8
+  decoded as version 2, `smoothing=false`, `cutoff_hz=50.0`, axes/buttons
+  preserved).
+- Passthrough at 420000 and 115200 baud: 65/65 raw bytes exact at 420000,
+  60/60 and 62/62 at 115200; idle watchdog reboot at 5.05 s; CDC-close exit at
+  0.94 s.
+- CLI compatibility: status reports all 24 upstream keys + 4 fork keys;
+  injected `LinkStatistics` frames appear as `rf_lq_pct=90`,
+  `rf_uplink_rssi_dbm=-72`, `rf_uplink_snr_db=-6` and feed
+  `link_quality_pct` (falls back to rate/age and expires after 2 s); telemetry
+  pushes every ~101 ms at 100 ms; 549-character `app set map` payload applies
+  live and auto-saves; invalid maps return `bad_map_json`; upstream
+  axis/button/defaults/exit/get commands and auto-saved state survive the
+  `exit` reboot.
+- Live ELRS receiver on another Pico with this firmware: ~327 frames/s,
+  `LinkStatistics` valid (LQ ~97–98%, RSSI −53…−48 dBm, SNR 9–10 dB),
+  `link_quality_pct` ~96–97, HID `1000 Hz`, jitter ~1.2 ms, 0 missed ticks;
+  config migrated from v1 to v2 (`deadband 4`, smoothing off, cutoff 50.0).
+
+## Comparison against upstream C++
+
+```powershell
+python tools\compare_upstream.py run --target fork --sim COM12 --out fork.json
+python tools\compare_upstream.py run --target upstream --sim COM12 --out upstream.json
+python tools\compare_upstream.py report fork.json upstream.json --md docs\upstream-comparison.md
+```
+
+`tools/compare_upstream.py` drives the same CRSF/HID/CLI scenarios on the
+Rust fork and the upstream C++ firmware (upstream reference:
+`SSpicha/RP2040-CRSF-to-USB-Gamepad` `9a772de`) and produces the Markdown
+report in [upstream-comparison.md](upstream-comparison.md): mapping/axes
+12/12, deadband 8/8, buttons 4/4, identical defaults, matching PT1 step
+curves, with failsafe/passthrough/HID cadence/CLI/config differences
+documented in section 7.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+- `host-tests` — `cargo test -p crsf-core --target x86_64-unknown-linux-gnu`
+  and `python3 tools/crsf_debug.py --selftest`;
+- `firmware` — `cargo build --release -p crsf-gamepad-rs` for
+  `thumbv6m-none-eabi`;
+- `companion-web` — `npm ci`, `npm test`, `npm run build` in `companion-web/`.

@@ -1,0 +1,158 @@
+# CLI protocol reference
+
+The fork exposes a CDC-ACM serial port (115200 8N1, USB VID:PID `1209:0001`,
+protocol `0.2.0-fork`). Commands are newline-terminated lines:
+
+- JSON replies are single-line JSON terminated by LF (like upstream). The
+  fork prints no prompt; the upstream `# ` prompt is stripped by the companion
+  app.
+- Legacy text replies (`set smoothing`, `set cutoff`, `version`, `get ...`,
+  `exit`, `serialpassthrough`) are terminated by CRLF.
+- The CLI line buffer is 1024 bytes, so compact companion-web `app set map`
+  payloads (~540 bytes) fit; upstream C++ truncates CLI lines at 256 bytes.
+- Errors are JSON: `{"type":"error","msg":"..."}` (for example `bad cutoff`,
+  `bad smoothing`, `bad axis index`, `min must be < max`, `bad baud`); unknown
+  commands answer `{"type":"error","msg":"unknown","cmd":"..."}`.
+
+## Fork-native commands
+
+These return `{"type":"ok"}` and change RAM only; persist with `app save`.
+
+| Command | Reply / notes |
+|---|---|
+| `app ping` | `{"type":"pong"}` |
+| `app get proto` | `{"type":"proto","version":"0.2.0-fork"}` |
+| `app get status` / `app get telemetry` | status JSON (28 keys, see below); legacy `status` returns the same JSON |
+| `app get channels` | status JSON + `"channels":[16 raw 11-bit values]` |
+| `app get map` | `{"type":"map","axes":[{ch,min,max,invert}×6],"buttons":[{idx,ch,th}×16]}` |
+| `app get config` | `{"type":"config","version":2,"seq":N,"deadband":…,"smoothing":…,"cutoff_hz":…,"axes":[…],"buttons":[…]}` |
+| `app set axis <0-5> ch\|min\|max\|invert <v>` | `{"type":"ok"}`; `ch` 0..15, `min`/`max` 0..2047 with min < max, `invert` 0/1 |
+| `app set button <0-15> ch\|th <v>` | `{"type":"ok"}`; `ch` 0..15, `th` 0..2047 |
+| `app set deadband <0-1000>` | `{"type":"ok"}` |
+| `app set smoothing 0\|1\|on\|off\|true\|false` | `{"type":"ok"}` |
+| `app set cutoff <hz>` | `{"type":"ok"}`; finite 0.1..1000 Hz |
+| `app reset` | `{"type":"ok","reset":true}`; factory defaults in RAM, not saved until `app save` |
+| `app save` | `{"type":"ok","saved":true,"seq":N}`; writes config to flash (erase, write, read-back verify, `seq += 1`) |
+| `app reboot` (alias `reboot`) | `{"type":"ok","rebooting":true}` then system reset |
+| `dfu` / `bootloader` | `{"type":"ok","msg":"rebooting_to_bootloader"}` then ROM USB bootloader (`RPI-RP2`) |
+| `serialpassthrough [baud]` | raw CDC↔UART bridge, default 420000 (see below) |
+| `serialpassthrough <port> <baud>` | same, Betaflight CLI style (last token = baud) |
+| `set smoothing on\|off` | text `Smoothing: ON` / `Smoothing: OFF` (upstream legacy command; RAM only on the fork, use `app save` to persist) |
+| `set cutoff <hz>` | text `Cutoff: <hz> Hz` (validated 0.1..1000; RAM only on the fork, use `app save` to persist) |
+| `version` | `Betaflight / RP2040-CRSF-RS (fork) 0.2.0` |
+
+## Upstream-compatible commands
+
+These use upstream reply shapes and **auto-save immediately to flash**
+(`seq += 1`) like upstream does to its EEPROM.
+
+| Command | Reply / notes |
+|---|---|
+| `get <...>` | `serialrx_provider = CRSF` if the line contains `serialrx_provider`, otherwise `OK` |
+| `app sub telemetry <ms>` | `{"type":"ack","stream":"telemetry","interval_ms":N}`; `N` clamped to 50..2000; pushes status JSON including 16 raw `channels` immediately and then every `N` ms |
+| `app unsub` | `{"type":"ack","stream":"off"}`; stops the telemetry stream |
+| `app set axis <idx> <ch>` | `{"type":"ack","set":"axis"}`; errors `invalid_axis_or_channel` / `bad_format` |
+| `app set button <idx> <ch> <th>` | `{"type":"ack","set":"button"}`, `th` 900..1900; errors `invalid_button_mapping` / `bad_format` |
+| `app set defaults` | `{"type":"ack","set":"defaults"}`; resets axis channels to 0..5, button channels to CH7..CH16 + CH7..CH12 and thresholds to 1500; keeps calibration (min/max/invert), deadband and smoothing |
+| `app set map <json>` | `{"type":"ack","set":"map"}` or `{"type":"error","msg":"bad_map_json"}`; format below |
+| `exit` | text `Rebooting...` then reset (upstream alias of `reboot`) |
+
+Dual syntax is resolved by the field keyword: `app set axis 0 3` (2 arguments)
+is the upstream format, while `app set axis 0 ch 3` / `app set axis 0 max 1500`
+is fork-native. Likewise `app set button 0 4 1600` is upstream format and
+`app set button 0 ch 4` / `app set button 0 th 1600` is fork-native.
+
+### `app set map <json>`
+
+A flat JSON object:
+
+- required: `a0..a5` (axis channels 0..15) and `b0..b15` (button channels 0..15);
+- optional: `t0..t15` thresholds (900..1900, default 1500), `min0..min5` and
+  `max0..max5` calibration (0..2047, defaults 172 and 1811, `min < max`
+  enforced), `inv0..inv5` inversion (0/1, default 0);
+- unknown keys are ignored; omitted optional fields reset to the defaults
+  above (they do not keep the previous map);
+- on any validation error the reply is `{"type":"error","msg":"bad_map_json"}`
+  and the configuration is left unchanged.
+
+The companion app sends this command with a compact payload of about 540 bytes.
+
+## `app get status` fields
+
+The status JSON has 28 keys: all 24 upstream companion-web fields plus four
+fork HID metrics. A telemetry push adds `"channels":[…]`; `app get status` and
+`app get channels` do not.
+
+| Key | Meaning |
+|---|---|
+| `type` | `"status"` |
+| `proto` | `"0.2.0-fork"` (upstream `1.0`) |
+| `uptime_ms` | milliseconds since boot |
+| `mode` | `"gamepad"` or `"passthrough"` |
+| `packets` | fork: RC frames received since boot |
+| `packet_rate_hz` | RC frames per second in the last 1 s window |
+| `link_active` | true if the newest RC frame is younger than 500 ms |
+| `last_packet_age_ms` | age of the newest RC frame; `501` while inactive |
+| `link_quality_pct` | upstream formula, see below |
+| `rf_stats_valid` | true if a `LinkStatistics` frame arrived within 2 s |
+| `rf_lq_pct` | last uplink link quality from `LinkStatistics` (kept after expiry) |
+| `rf_uplink_rssi_dbm` | `-uplink_rssi_1` from `LinkStatistics` |
+| `rf_uplink_snr_db` | uplink SNR from `LinkStatistics` |
+| `rf_stats_age_ms` | age of `LinkStatistics`; `0` when invalid |
+| `smoothing` | bool |
+| `cutoff_hz` | one decimal, e.g. `50.0` |
+| `deadband` | raw counts |
+| `loop0_hz` | fork: HID tick rate; upstream: core 0 loop rate |
+| `loop1_hz` | fork: UART reads with data per second; upstream: core 1 loop rate |
+| `process_avg_us`, `process_p95_us`, `process_max_us` | fork: snapshot + PT1 + HID report build (max/p95/avg over up to 64 samples per 1 s window); upstream: axis/button processing |
+| `transport_overflow` | cumulative UART RX error/overrun count |
+| `transport_max_buffered` | largest single UART read in bytes |
+| `mem_free` | fork: free RAM below the current stack pointer (no heap); upstream: free heap |
+| `hid_hz` | fork: HID reports sent in the last 1 s window |
+| `hid_jitter_max_us` | fork: maximum HID tick interval in that window |
+| `hid_missed_ticks` | fork: ticks whose interval exceeded 1.5 ms |
+
+`link_quality_pct`: if the link is active and `rf_stats_age_ms < 2000`,
+`clamp(rf_lq_pct - rf_stats_age_ms * 0.02, 0, 100)`; otherwise if active,
+`clamp(min(packet_rate_hz / 2.5, 100) - last_packet_age_ms * 0.12, 0, 100)`;
+0 while inactive (integer truncation like upstream). Note that one 1 s HID
+metrics window may show a ~20 ms jitter spike / `hid_missed_ticks=2` when it
+contains a blocking flash sector erase (`app save` or an auto-saving command).
+
+## PT1 smoothing
+
+Per-axis first-order low-pass filter evaluated at the 1 kHz HID tick with the
+measured tick `dt`: `rc = 1/(2π·cutoff)`, `alpha = dt / (rc + dt)`. Cutoff is
+0.1–1000 Hz, default 50.0 Hz, smoothing default off. When the link is
+inactive, the HID report is the failsafe report (`[0, 0, -32767, 0, 0, 0]`,
+no buttons) and the filter state is reset to it, so recovery ramps from the
+failsafe axis values instead of a stale state.
+
+## Passthrough mode (`serialpassthrough`)
+
+Replies with the upstream text line `Entering Passthrough mode...`, switches
+UART0 to the requested baud (1200–4 000 000; invalid values return a JSON
+`bad baud` error and stay in CLI), then bridges bytes transparently in both
+directions (8-bit clean, no line/JSON processing): CDC OUT → UART0 TX,
+UART0 RX → CDC IN. CRSF parsing and the CLI are suspended; HID keeps its
+1 kHz cadence and reports failsafe while bypassed. Config in flash is
+untouched.
+
+Exit is automatic, back into gamepad mode at 420000 baud, by MCU reset on:
+
+- 5 s without any byte after traffic has flowed (upstream watchdog);
+- host closing CDC / dropping DTR;
+- USB CDC read/write error.
+
+## Config validation and flash record
+
+Validation: `min < max`, calibration 0..2047, axis/button/channel indices in
+range, deadband 0..1000, cutoff finite 0.1..=1000 Hz, map thresholds
+900..1900.
+
+Flash record: magic `CRSF`, version 2, `seq`, 99 bytes total (deadband, axes,
+buttons, smoothing flag, f32 cutoff, CRC32). Legacy 94-byte version 1 records
+are still decoded and get smoothing off / 50 Hz defaults. Slots are the last
+two 4 KiB sectors at offsets `0x1FE000` and `0x1FF000` (last 8 KiB of the
+2 MiB flash); alternating writes plus read-back verification mean a failed
+save cannot destroy the previous record.
