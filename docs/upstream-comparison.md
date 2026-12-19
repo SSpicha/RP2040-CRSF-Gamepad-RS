@@ -2,10 +2,10 @@
 
 Обидві прошивки по черзі прошивались на ту саму Pico з тим самим CH340 (COM12, 420000 8N1) і перевірялись однаковим набором CRSF-кадрів, HID-репортів і CLI-команд (`tools/compare_upstream.py`).
 
-- Rust-форк: коміт `66a91dd`, UF2 203 264 Б (SHA256 `5F9BB953…`), `1209:0001`, протокол `0.2.0-fork`.
+- Rust-форк: коміт `5391f9c`, UF2 203 264 Б (SHA256 `5F9BB953…`), `1209:0001`, протокол `0.2.0-fork`.
 - Upstream C++: `SSpicha/RP2040-CRSF-to-USB-Gamepad` `9a772de` (`git describe`: `v4.1.0-beta-9-g9a772de`; команда `version` відповідає `Betaflight / RP2040-CRSF-Bridge 4.0.0`); прошито `release/firmware.uf2` (273 920 Б, SHA256 `FCD010D9…`), фактично енумерується як `239a:cafe`, протокол `1.0`. Джерело з цього ж коміту, зібране PlatformIO (`yd_rp2040`, UF2 279 552 Б, SHA256 `9F5D5B39…`), дає ті самі USB VID/PID: заявлений у `platformio.ini` спуфінг `045E:028E` не застосувався (обидва артефакти енумеруються як `239a:cafe`).
 
-Дані форку оновлено на коміті `66a91dd` (поточний білд, UF2 нижче); upstream-вимірювання без змін — прошивка й артефакт ті самі, що й у попередньому прогоні.
+Дані форку оновлено на коміті `5391f9c` (поточний білд, UF2 нижче); upstream-вимірювання без змін — прошивка й артефакт ті самі, що й у попередньому прогоні.
 
 ## 1. Ідентичність USB / CLI
 
@@ -183,7 +183,7 @@ Failsafe з увімкненим smoothing: X був 32767, під час тиш
 - **CLI-форматування**: upstream друкує промпт `# `; форк — ні. JSON-відповіді в обох завершуються LF, legacy-текстові відповіді форку — CRLF; на невідому команду форк відповідає JSON-помилкою. Legacy `status` у форку повертає JSON (в upstream — текст `Link: ..., Rate: ..., Smoothing: ..., Cutoff: ...`).
 - **LED**: обидва використовують GP16 WS2812, GRB, brightness 40, ті самі кольори (orange passthrough 150 мс, red failsafe 500 мс, green active, cyan active+smoothing); upstream оновлює LED кожен цикл, форк — на зміну стану. Візуальне порівняння LED у цьому прогоні не автоматизоване.
 
-**Реалізовано в коміті `66a91dd` (перевірено на пристрої: `tools/crsf_debug.py` — 182/182 перевірок; порівняльний прогін форку — `tools/compare_upstream.py run --target fork`):**
+**Реалізовано в коміті `5391f9c` (перевірено на пристрої: `tools/crsf_debug.py` — 182/182 перевірок; порівняльний прогін форку — `tools/compare_upstream.py run --target fork`):**
 
 - `app sub telemetry <ms>` / `app unsub`: періодичний push `status` із 16 сирими каналами (`channels`), інтервал обмежується 50..2000 мс, відповіді `{"type":"ack","stream":"telemetry","interval_ms":N}` / `{"type":"ack","stream":"off"}`; після `app unsub` push припиняється. `app get telemetry` залишається аліасом `app get status`.
 - Розширений `app get status`: 28 ключів — усі 24 ключі upstream companion-web (`proto`, `uptime_ms`, `mode`, `packet_rate_hz`, `link_quality_pct`, `rf_stats_valid`, `rf_lq_pct`, `rf_uplink_rssi_dbm`, `rf_uplink_snr_db`, `rf_stats_age_ms`, `loop0_hz`, `loop1_hz`, `process_avg_us`, `process_p95_us`, `process_max_us`, `transport_overflow`, `transport_max_buffered`, `mem_free` тощо) плюс форкові `packets`, `hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`. Формули `link_quality_pct` (свіжі RF-статистики <2 с: `LQ − age·0.02`, інакше `rate/2.5 − age·0.12`), `last_packet_age_ms = 501` при неактивному лінку та `rf_uplink_rssi_dbm = -uplink_rssi_1` збігаються з upstream. `mem_free` — вільна RAM до стека (у форку немає heap), `loop0_hz≈1000` (тік HID-задачі), `loop1_hz` — ітерації читання UART із даними, `process_*_us` — snapshot + PT1 + побудова HID-репорту; тому абсолютні значення цих метрик інші, ніж в upstream, але схема та сенс ті самі.

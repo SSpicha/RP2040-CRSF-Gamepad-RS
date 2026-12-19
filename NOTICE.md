@@ -1,6 +1,7 @@
 # NOTICE — independent fork
 
-This repository is an **independent Rust fork** of:
+This repository (<https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS>) is an
+**independent Rust fork** of:
 
 - https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad
 

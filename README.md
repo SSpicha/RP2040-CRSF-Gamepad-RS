@@ -1,8 +1,28 @@
 # RP2040-CRSF-Gamepad-RS (independent Rust fork)
 
+[![CI](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/actions/workflows/ci.yml/badge.svg)](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/SSpicha/RP2040-CRSF-Gamepad-RS?label=release)](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/releases/latest)
+
+Repository: <https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS>
+
 An **independent fork** of [SSpicha/RP2040-CRSF-to-USB-Gamepad](https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad)
 rewritten in Rust (embassy) for RP2040. It is not a new upstream version.
 See [NOTICE.md](NOTICE.md) for attribution and ownership notes.
+
+## Releases
+
+Prebuilt artifacts are attached to [GitHub Releases](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/releases):
+
+- `firmware.uf2` — RP2040 firmware for the fork (USB `1209:0001`, protocol
+  `0.2.0-fork`; 203,264 B, SHA256 `5F9BB953…`). Hold BOOTSEL while plugging
+  the Pico in and copy it to the `RPI-RP2` drive, or use `tools/flash.py` once
+  the fork is already running.
+- `companion-app.html` — single-file web companion (same file as
+  `companion-web/companion-app.html`), open in Chrome/Edge over HTTPS or
+  localhost; append `?demo=1` to preview without hardware.
+
+Detailed hardware comparison with upstream C++:
+[docs/upstream-comparison.md](docs/upstream-comparison.md).
 
 Goal: a cleaner, testable alternative implementation — composite USB
 (CDC-ACM CLI + HID gamepad), in-fork CRSF framing in `crsf-core`, deterministic
@@ -99,6 +119,10 @@ Architecture: single core, no dual-core sync, no async mutexes; shared state
 is `Mutex<CriticalSectionRawMutex, Cell<...>>` with single-writer semantics.
 
 ## Build & flash
+
+Prebuilt `firmware.uf2` is attached to
+[GitHub Releases](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/releases/latest);
+to build from source:
 
 Prerequisites: Rust stable, `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 
