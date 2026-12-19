@@ -16,8 +16,7 @@ embassy-futures = "0.1"
 # USB: composite CDC-ACM + HID on one device
 embassy-usb = "0.6"
 
-# protocol + helpers
-crsf = "2.0.1"
+# helpers (CRSF framing/CRC lives in crsf-core, unit-tested on the host)
 smart-leds = "0.4"
 heapless = "0.9"
 embedded-io-async = "0.7"

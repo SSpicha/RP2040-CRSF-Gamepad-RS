@@ -144,6 +144,141 @@ pub const DEFAULT_CONFIG: Config = Config {
     cutoff_hz: SMOOTHING_DEFAULT_CUTOFF_HZ,
 };
 
+// ---------------------------------------------------------------------------
+// CRSF frame parser (in-fork, replaces the `crsf` 2.0.1 crate in the firmware)
+// ---------------------------------------------------------------------------
+//
+// Why not `crsf` 2.0.1: its `PacketParser::next_raw_packet` pops a full
+// `MAX_PACKET_LENGTH` (64) bytes from the ring buffer for every packet instead
+// of `2 + len_byte`. When several frames arrive in one UART read (e.g. an RC
+// frame immediately followed by LinkStatistics), the bytes after the first
+// frame are silently discarded: LinkStatistics never parsed and RC frames were
+// dropped. This parser consumes exactly one frame per packet and resyncs on
+// the next valid address byte after any error.
+
+/// Valid CRSF sync/destination addresses (handset, controller, receiver, transmitter).
+pub const CRSF_ADDRESSES: [u8; 4] = [0xEA, 0xC8, 0xEC, 0xEE];
+pub const CRSF_TYPE_LINK_STATISTICS: u8 = 0x14;
+pub const CRSF_TYPE_RC_CHANNELS_PACKED: u8 = 0x16;
+/// Largest CRSF frame: address + length + 62 bytes (type + payload + CRC).
+pub const CRSF_FRAME_MAX: usize = 64;
+/// Length byte covers type + payload + CRC, so it ranges 2..=62.
+const CRSF_LEN_MIN: usize = 2;
+const CRSF_LEN_MAX: usize = 62;
+
+/// CRC-8/DVB-S2 (poly 0xD5, init 0) as used by CRSF over type + payload.
+pub fn crc8_dvb_s2(data: &[u8]) -> u8 {
+    let mut crc: u8 = 0;
+    for &b in data {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 { (crc << 1) ^ 0xD5 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// Decoded CRSF frame as far as the gamepad needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrsfFrame {
+    RcChannels([u16; 16]),
+    LinkStatistics { rssi: u8, lq: u8, snr: i8 },
+    /// Well-formed frame of a type the fork does not interpret.
+    Other(u8),
+}
+
+/// Incremental CRSF frame parser: push UART bytes, pull complete frames.
+pub struct CrsfParser {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl CrsfParser {
+    pub const fn new() -> Self {
+        Self { buf: [0; 128], len: 0 }
+    }
+
+    /// Append received bytes. The caller drains `next_frame()` after each
+    /// `push_bytes` chunk of at most 64 bytes, so 128 bytes never overflows
+    /// (at most 63 leftover bytes + 64 new bytes).
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+    }
+
+    /// Drop the first `n` buffered bytes.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.len);
+        self.buf.copy_within(n..self.len, 0);
+        self.len -= n;
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.len
+    }
+
+    /// Next complete frame, if any. `Err(())` reports a framing/CRC error that
+    /// was skipped; parsing resumes on the following bytes.
+    pub fn next_frame(&mut self) -> Option<Result<CrsfFrame, ()>> {
+        // Sync: drop bytes until a CRSF address byte.
+        while self.len > 0 && !CRSF_ADDRESSES.contains(&self.buf[0]) {
+            self.consume(1);
+        }
+        if self.len < 2 {
+            return None;
+        }
+        let len_byte = self.buf[1] as usize;
+        if !(CRSF_LEN_MIN..=CRSF_LEN_MAX).contains(&len_byte) {
+            self.consume(1);
+            return Some(Err(()));
+        }
+        let total = 2 + len_byte;
+        if self.len < total {
+            return None;
+        }
+        let crc = crc8_dvb_s2(&self.buf[2..total - 1]);
+        if crc != self.buf[total - 1] {
+            // Not a real frame boundary: advance one byte and resync rather
+            // than swallowing the bytes that may hold the next valid frame.
+            self.consume(1);
+            return Some(Err(()));
+        }
+        let frame_type = self.buf[2];
+        let payload = &self.buf[3..total - 1];
+        let frame = match frame_type {
+            CRSF_TYPE_RC_CHANNELS_PACKED if payload.len() == 22 => {
+                let mut ch = [0u16; 16];
+                for (i, slot) in ch.iter_mut().enumerate() {
+                    // 16 x 11-bit LSB-first bit stream (same packing as crsf).
+                    let bit = i * 11;
+                    let byte = bit / 8;
+                    let shift = bit % 8;
+                    let mut raw: u32 = 0;
+                    for k in 0..3 {
+                        if let Some(&b) = payload.get(byte + k) {
+                            raw |= (b as u32) << (8 * k);
+                        }
+                    }
+                    *slot = ((raw >> shift) & 0x07FF) as u16;
+                }
+                CrsfFrame::RcChannels(ch)
+            }
+            CRSF_TYPE_LINK_STATISTICS if payload.len() == 10 => CrsfFrame::LinkStatistics {
+                rssi: payload[0],
+                lq: payload[2],
+                snr: payload[3] as i8,
+            },
+            other => CrsfFrame::Other(other),
+        };
+        self.consume(total);
+        Some(Ok(frame))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channels {
     pub ch: [u16; 16],
@@ -310,33 +445,148 @@ pub fn cutoff_tenths(cutoff_hz: f32) -> u32 {
     (cutoff_hz * 10.0 + 0.5) as u32
 }
 
+/// CRSF uplink LinkStatistics snapshot (0x14), same fields the upstream
+/// `printJsonStatus` reports. `rssi` is the positive magnitude from
+/// `uplink_rssi_1`; JSON prints it as `-rssi` dBm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RfStats {
+    pub rssi: u8,
+    pub lq: u8,
+    pub snr: i8,
+    /// Milliseconds since the last LinkStatistics packet, `None` if never seen.
+    pub age_ms: Option<u64>,
+}
+
+impl RfStats {
+    /// Upstream treats RF stats as valid for 2 s after the last packet.
+    pub fn is_valid(&self) -> bool {
+        matches!(self.age_ms, Some(age) if age < 2000)
+    }
+}
+
+/// Runtime metrics and derived values reported in `app get status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
+    // Fork-specific device metrics (kept for existing clients/harness).
     pub hid_hz: u32,
     pub jitter_max_us: u32,
     pub missed_ticks: u32,
+    // Upstream-compatible runtime metrics.
+    pub uptime_ms: u32,
+    pub passthrough: bool,
+    pub packet_rate_hz: u32,
+    pub rf: RfStats,
+    pub loop0_hz: u32,
+    pub loop1_hz: u32,
+    pub process_avg_us: u32,
+    pub process_p95_us: u32,
+    pub process_max_us: u32,
+    pub transport_overflow: u32,
+    pub transport_max_buffered: u32,
+    pub mem_free: u32,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            hid_hz: 0,
+            jitter_max_us: 0,
+            missed_ticks: 0,
+            uptime_ms: 0,
+            passthrough: false,
+            packet_rate_hz: 0,
+            rf: RfStats::default(),
+            loop0_hz: 0,
+            loop1_hz: 0,
+            process_avg_us: 0,
+            process_p95_us: 0,
+            process_max_us: 0,
+            transport_overflow: 0,
+            transport_max_buffered: 0,
+            mem_free: 0,
+        }
+    }
+}
+
+/// Port of upstream `calculateLinkQuality` / `calculateLinkQualityFromLq`:
+/// prefer fresh RF uplink LQ, otherwise derive quality from packet rate and
+/// frame age. Returns 0..=100 (integer truncation like the C++ casts).
+pub fn link_quality_pct(
+    packet_rate_hz: u32,
+    last_packet_age_ms: u32,
+    active: bool,
+    rf_lq_pct: u8,
+    rf_age_ms: Option<u64>,
+) -> u32 {
+    if !active {
+        return 0;
+    }
+    if let Some(age) = rf_age_ms {
+        if age < 2000 {
+            let quality = rf_lq_pct as f32 - age as f32 * 0.02;
+            return quality.clamp(0.0, 100.0) as u32;
+        }
+    }
+    let mut rate_score = packet_rate_hz as f32 / 2.5;
+    if rate_score > 100.0 {
+        rate_score = 100.0;
+    }
+    let quality = rate_score - last_packet_age_ms as f32 * 0.12;
+    quality.clamp(0.0, 100.0) as u32
+}
+
+/// Status JSON matching the upstream companion app schema, plus the fork's
+/// extra `packets` and `hid_*` metrics.
 pub fn status_json(
     channels: &Channels,
     metrics: &Metrics,
     cfg: &Config,
     include_channels: bool,
-) -> heapless::String<640> {
-    let mut s: heapless::String<640> = heapless::String::new();
+) -> heapless::String<1024> {
+    let mut s: heapless::String<1024> = heapless::String::new();
+    let active = channels.is_active();
+    // Upstream reports FAILSAFE_MS + 1 while inactive (never 999999).
+    let last_age_ms: u32 = if active {
+        channels.last_age_ms.unwrap_or(FAILSAFE_MS + 1).min(u32::MAX as u64) as u32
+    } else {
+        (FAILSAFE_MS + 1) as u32
+    };
+    let rf_valid = metrics.rf.is_valid();
+    let rf_age_reported = if rf_valid { metrics.rf.age_ms.unwrap_or(0) } else { 0 };
+    let quality =
+        link_quality_pct(metrics.packet_rate_hz, last_age_ms, active, metrics.rf.lq, metrics.rf.age_ms);
+    let tenths = cutoff_tenths(cfg.cutoff_hz);
     let _ = write!(
         s,
-        "{{\"type\":\"status\",\"proto\":\"{}\",\"link_active\":{},\"last_packet_age_ms\":{},\"packets\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{}",
+        "{{\"type\":\"status\",\"proto\":\"{}\",\"uptime_ms\":{},\"mode\":\"{}\",\"link_active\":{},\"packets\":{},\"packet_rate_hz\":{},\"last_packet_age_ms\":{},\"link_quality_pct\":{},\"rf_stats_valid\":{},\"rf_lq_pct\":{},\"rf_uplink_rssi_dbm\":-{},\"rf_uplink_snr_db\":{},\"rf_stats_age_ms\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"deadband\":{},\"loop0_hz\":{},\"loop1_hz\":{},\"process_avg_us\":{},\"process_p95_us\":{},\"process_max_us\":{},\"transport_overflow\":{},\"transport_max_buffered\":{},\"mem_free\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
         PROTO,
-        channels.is_active(),
-        channels.last_age_ms.unwrap_or(999_999),
+        metrics.uptime_ms,
+        if metrics.passthrough { "passthrough" } else { "gamepad" },
+        active,
         channels.packets,
+        metrics.packet_rate_hz,
+        last_age_ms,
+        quality,
+        rf_valid,
+        metrics.rf.lq,
+        metrics.rf.rssi,
+        metrics.rf.snr,
+        rf_age_reported,
+        cfg.smoothing,
+        tenths / 10,
+        tenths % 10,
+        cfg.deadband,
+        metrics.loop0_hz,
+        metrics.loop1_hz,
+        metrics.process_avg_us,
+        metrics.process_p95_us,
+        metrics.process_max_us,
+        metrics.transport_overflow,
+        metrics.transport_max_buffered,
+        metrics.mem_free,
         metrics.hid_hz,
         metrics.jitter_max_us,
-        metrics.missed_ticks,
-        cfg.deadband,
-        cfg.smoothing,
-        cutoff_tenths(cfg.cutoff_hz) / 10,
-        cutoff_tenths(cfg.cutoff_hz) % 10
+        metrics.missed_ticks
     );
     if include_channels {
         let _ = s.push_str(",\"channels\":[");
@@ -405,6 +655,189 @@ pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
     push_buttons_json(&mut s, cfg);
     let _ = s.push('}');
     s
+}
+
+/// Upstream `applyDefaultMapping()`: reset channel mapping, buttons and
+/// thresholds to factory defaults while leaving axis calibration
+/// (min/max/invert), deadband and smoothing untouched.
+pub fn reset_mapping(cfg: &mut Config) {
+    for (i, a) in cfg.axes.iter_mut().enumerate() {
+        a.ch = i;
+    }
+    for (i, b) in cfg.buttons.iter_mut().enumerate() {
+        b.ch = 6 + (i % 10);
+        b.th = BUTTON_TH;
+    }
+}
+
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn parse_json_key<'a>(b: &'a [u8], i: &mut usize) -> Result<&'a str, ()> {
+    skip_json_ws(b, i);
+    if *i >= b.len() || b[*i] != b'"' {
+        return Err(());
+    }
+    *i += 1;
+    let start = *i;
+    while *i < b.len() && b[*i] != b'"' {
+        let c = b[*i];
+        if !(c.is_ascii_graphic()) || c == b'\\' || *i - start >= 32 {
+            return Err(());
+        }
+        *i += 1;
+    }
+    if *i >= b.len() {
+        return Err(());
+    }
+    let key = core::str::from_utf8(&b[start..*i]).map_err(|_| ())?;
+    *i += 1;
+    Ok(key)
+}
+
+fn parse_json_int(b: &[u8], i: &mut usize) -> Result<i64, ()> {
+    skip_json_ws(b, i);
+    let start = *i;
+    if *i < b.len() && b[*i] == b'-' {
+        *i += 1;
+    }
+    let digits = *i;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i == digits || *i - start > 10 {
+        return Err(());
+    }
+    let text = core::str::from_utf8(&b[start..*i]).map_err(|_| ())?;
+    text.parse::<i64>().map_err(|_| ())
+}
+
+fn apply_map_field(
+    cfg: &mut Config,
+    key: &str,
+    value: i64,
+    seen_a: &mut u8,
+    seen_b: &mut u16,
+) -> Result<(), ()> {
+    let bytes = key.as_bytes();
+    let mut split = 0usize;
+    while split < bytes.len() && bytes[split].is_ascii_alphabetic() {
+        split += 1;
+    }
+    if split == 0 || split == bytes.len() || !bytes[split..].iter().all(|c| c.is_ascii_digit()) {
+        return Ok(()); // unknown key, like upstream's key-search parser
+    }
+    let idx: usize = key[split..].parse().map_err(|_| ())?;
+    let val = value;
+    match &key[..split] {
+        "a" if idx < 6 => {
+            if !(0..=15).contains(&val) {
+                return Err(());
+            }
+            cfg.axes[idx].ch = val as usize;
+            *seen_a |= 1 << idx;
+        }
+        "b" if idx < 16 => {
+            if !(0..=15).contains(&val) {
+                return Err(());
+            }
+            cfg.buttons[idx].ch = val as usize;
+            *seen_b |= 1 << idx;
+        }
+        "t" if idx < 16 => {
+            if !(900..=1900).contains(&val) {
+                return Err(());
+            }
+            cfg.buttons[idx].th = val as u16;
+        }
+        "min" if idx < 6 => {
+            if !(0..=2047).contains(&val) {
+                return Err(());
+            }
+            cfg.axes[idx].min = val as u16;
+        }
+        "max" if idx < 6 => {
+            if !(0..=2047).contains(&val) {
+                return Err(());
+            }
+            cfg.axes[idx].max = val as u16;
+        }
+        "inv" if idx < 6 => {
+            cfg.axes[idx].invert = val != 0;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parse the compact flat JSON accepted by upstream `app set map <json>`:
+/// required `a0..a5` (axis channels) and `b0..b15` (button channels), optional
+/// `t0..t15` (thresholds, default 1500), `min0..min5`/`max0..max5` (defaults
+/// 172/1811) and `inv0..inv5` (default 0). Unknown keys are ignored.
+/// Missing optional fields reset to upstream defaults, not the previous map.
+/// `base` keeps deadband/smoothing/cutoff. Fork limits min/max to 0..=2047 and
+/// requires min < max (the flash config validation rules).
+pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, ()> {
+    let mut cfg = *base;
+    for a in cfg.axes.iter_mut() {
+        a.min = CRSF_MIN;
+        a.max = CRSF_MAX;
+        a.invert = false;
+        a.ch = 0;
+    }
+    for b in cfg.buttons.iter_mut() {
+        b.ch = 0;
+        b.th = BUTTON_TH;
+    }
+    let b = json.as_bytes();
+    let mut i = 0usize;
+    skip_json_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return Err(());
+    }
+    i += 1;
+    skip_json_ws(b, &mut i);
+    let mut seen_a = 0u8;
+    let mut seen_b = 0u16;
+    if i < b.len() && b[i] == b'}' {
+        i += 1;
+    } else {
+        loop {
+            let key = parse_json_key(b, &mut i)?;
+            skip_json_ws(b, &mut i);
+            if i >= b.len() || b[i] != b':' {
+                return Err(());
+            }
+            i += 1;
+            let value = parse_json_int(b, &mut i)?;
+            apply_map_field(&mut cfg, key, value, &mut seen_a, &mut seen_b)?;
+            skip_json_ws(b, &mut i);
+            if i >= b.len() {
+                return Err(());
+            }
+            match b[i] {
+                b',' => i += 1,
+                b'}' => {
+                    i += 1;
+                    break;
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    skip_json_ws(b, &mut i);
+    if i != b.len() || seen_a != 0x3F || seen_b != 0xFFFF {
+        return Err(());
+    }
+    for a in cfg.axes.iter() {
+        if a.min >= a.max {
+            return Err(());
+        }
+    }
+    Ok(cfg)
 }
 
 /// Parse `serialpassthrough [baud]` or `serialpassthrough <port> <baud>`.
@@ -618,7 +1051,7 @@ mod tests {
     fn status_json_shape() {
         let mut ch = active([1000; 16]);
         ch.packets = 42;
-        let m = Metrics { hid_hz: 1000, jitter_max_us: 120, missed_ticks: 0 };
+        let m = Metrics { hid_hz: 1000, jitter_max_us: 120, missed_ticks: 0, uptime_ms: 1234, ..Default::default() };
         let mut cfg = DEFAULT_CONFIG;
         cfg.smoothing = true;
         cfg.cutoff_hz = 45.5;
@@ -630,9 +1063,47 @@ mod tests {
         assert!(s.contains("\"smoothing\":true"));
         assert!(s.contains("\"cutoff_hz\":45.5"));
         assert!(!s.contains("channels"));
+        // Upstream fields and fork metrics must all be present.
+        for key in [
+            "\"proto\":\"0.2.0-fork\"", "\"uptime_ms\":1234", "\"mode\":\"gamepad\"",
+            "\"packet_rate_hz\":", "\"last_packet_age_ms\":", "\"link_quality_pct\":",
+            "\"rf_stats_valid\":false", "\"rf_lq_pct\":0", "\"rf_uplink_rssi_dbm\":-0",
+            "\"rf_uplink_snr_db\":0", "\"rf_stats_age_ms\":0", "\"deadband\":4",
+            "\"loop0_hz\":", "\"loop1_hz\":", "\"process_avg_us\":", "\"process_p95_us\":",
+            "\"process_max_us\":", "\"transport_overflow\":", "\"transport_max_buffered\":",
+            "\"mem_free\":", "\"hid_hz\":1000", "\"hid_jitter_max_us\":120",
+            "\"hid_missed_ticks\":0",
+        ] {
+            assert!(s.contains(key), "status missing {key}: {s}");
+        }
         let s = status_json(&ch, &m, &DEFAULT_CONFIG, true);
         assert!(s.contains("\"channels\":[1000"));
         assert!(s.ends_with("]}"));
+        // The full reply with channels must not hit the 1024-byte buffer cap.
+        let mut full = Channels::new();
+        full.ch = [2047; 16];
+        full.last_age_ms = Some(1);
+        full.packets = u32::MAX;
+        let m2 = Metrics {
+            hid_hz: 1000,
+            jitter_max_us: 1200,
+            missed_ticks: 0,
+            uptime_ms: u32::MAX,
+            packet_rate_hz: 250,
+            rf: RfStats { rssi: 120, lq: 100, snr: -120, age_ms: Some(1999) },
+            loop0_hz: 1000,
+            loop1_hz: 1000,
+            process_avg_us: 1000,
+            process_p95_us: 1000,
+            process_max_us: 1000,
+            transport_overflow: 1000,
+            transport_max_buffered: 1000,
+            mem_free: 0,
+            ..Default::default()
+        };
+        let s = status_json(&full, &m2, &cfg, true);
+        assert!(s.ends_with("]}"));
+        assert!(s.len() < s.capacity());
     }
 
     #[test]
@@ -670,14 +1141,14 @@ mod tests {
     fn cutoff_json_rounds_to_tenths() {
         let mut cfg = DEFAULT_CONFIG;
         let ch = active([CRSF_CENTER; 16]);
-        let m = Metrics { hid_hz: 1000, jitter_max_us: 0, missed_ticks: 0 };
+        let m = Metrics { hid_hz: 1000, jitter_max_us: 0, missed_ticks: 0, ..Default::default() };
         for (hz, text) in [(0.1f32, "0.1"), (0.15, "0.2"), (33.3, "33.3"), (1000.0, "1000.0")] {
             cfg.cutoff_hz = hz;
             let mut want_cfg: heapless::String<32> = heapless::String::new();
             let _ = write!(want_cfg, "\"cutoff_hz\":{text},");
             assert!(config_json(&cfg, 0).contains(want_cfg.as_str()), "{hz}");
             let mut want_st: heapless::String<32> = heapless::String::new();
-            let _ = write!(want_st, "\"cutoff_hz\":{text}}}");
+            let _ = write!(want_st, "\"cutoff_hz\":{text},");
             assert!(status_json(&ch, &m, &cfg, false).contains(want_st.as_str()), "{hz}");
         }
     }
@@ -903,5 +1374,378 @@ mod tests {
         assert_eq!(axes[0], -32767);
         let buttons = u32::from_le_bytes([r[12], r[13], r[14], r[15]]);
         assert_eq!(buttons & 1, 1, "button 0 must follow CH10");
+    }
+
+    #[test]
+    fn status_inactive_reports_upstream_age_and_zero_quality() {
+        let ch = Channels::new();
+        let m = Metrics { packet_rate_hz: 150, ..Default::default() };
+        let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
+        assert!(s.contains("\"link_active\":false"));
+        assert!(s.contains("\"last_packet_age_ms\":501"), "{s}");
+        assert!(s.contains("\"link_quality_pct\":0"), "{s}");
+        let mut stale = active([CRSF_CENTER; 16]);
+        stale.last_age_ms = Some(900);
+        let s = status_json(&stale, &m, &DEFAULT_CONFIG, false);
+        assert!(s.contains("\"last_packet_age_ms\":501"), "{s}");
+    }
+
+    #[test]
+    fn link_quality_matches_upstream_formulas() {
+        // No RF stats: rate/2.5 capped at 100, minus age * 0.12.
+        assert_eq!(link_quality_pct(150, 5, true, 0, None), 59);
+        assert_eq!(link_quality_pct(250, 1, true, 0, None), 99);
+        assert_eq!(link_quality_pct(500, 0, true, 0, None), 100);
+        assert_eq!(link_quality_pct(150, 500, true, 0, None), 0);
+        assert_eq!(link_quality_pct(150, 1, false, 100, Some(1)), 0);
+        // Fresh RF stats: LQ minus age * 0.02 (valid for < 2000 ms).
+        assert_eq!(link_quality_pct(150, 5, true, 90, Some(100)), 88);
+        assert_eq!(link_quality_pct(150, 5, true, 100, Some(0)), 100);
+        assert_eq!(link_quality_pct(150, 5, true, 10, Some(1000)), 0);
+        // At/after 2 s RF stats are invalid and the rate formula takes over.
+        assert_eq!(link_quality_pct(150, 5, true, 100, Some(2000)), 59);
+        assert_eq!(link_quality_pct(150, 5, true, 100, Some(5000)), 59);
+    }
+
+    #[test]
+    fn status_reports_rf_stats_and_quality() {
+        let mut ch = active([CRSF_CENTER; 16]);
+        ch.last_age_ms = Some(4);
+        let m = Metrics {
+            packet_rate_hz: 150,
+            rf: RfStats { rssi: 72, lq: 90, snr: -6, age_ms: Some(100) },
+            ..Default::default()
+        };
+        let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
+        assert!(s.contains("\"rf_stats_valid\":true"), "{s}");
+        assert!(s.contains("\"rf_lq_pct\":90"), "{s}");
+        assert!(s.contains("\"rf_uplink_rssi_dbm\":-72"), "{s}");
+        assert!(s.contains("\"rf_uplink_snr_db\":-6"), "{s}");
+        assert!(s.contains("\"rf_stats_age_ms\":100"), "{s}");
+        assert!(s.contains("\"link_quality_pct\":88"), "{s}");
+        // Stale RF stats: invalid, age printed as 0, link quality falls back.
+        let m = Metrics {
+            packet_rate_hz: 150,
+            rf: RfStats { rssi: 72, lq: 90, snr: -6, age_ms: Some(2500) },
+            ..Default::default()
+        };
+        let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
+        assert!(s.contains("\"rf_stats_valid\":false"), "{s}");
+        assert!(s.contains("\"rf_stats_age_ms\":0"), "{s}");
+        assert!(s.contains("\"link_quality_pct\":59"), "{s}");
+    }
+
+    #[test]
+    fn parse_map_json_accepts_companion_payload() {
+        let mut base = DEFAULT_CONFIG;
+        base.deadband = 9;
+        base.smoothing = true;
+        base.cutoff_hz = 17.5;
+        let mut json: heapless::String<1024> = heapless::String::new();
+        let _ = json.push('{');
+        for i in 0..6 {
+            let _ = write!(
+                json,
+                "\"a{i}\":{}, \"min{i}\":{}, \"max{i}\":{}, \"inv{i}\":{},",
+                (i + 1) % 16,
+                200 + i * 10,
+                1700 + i * 10,
+                if i % 2 == 0 { 1 } else { 0 }
+            );
+        }
+        for i in 0..16 {
+            let _ = write!(json, "\"b{i}\":{},\"t{i}\":{},", (i * 3) % 16, 1000 + i * 10);
+        }
+        let _ = json.push_str("\"unknown\":123}");
+        let cfg = parse_map_json(&json, &base).expect("valid map");
+        for i in 0..6 {
+            assert_eq!(cfg.axes[i].ch, (i + 1) % 16);
+            assert_eq!(cfg.axes[i].min, 200 + i as u16 * 10);
+            assert_eq!(cfg.axes[i].max, 1700 + i as u16 * 10);
+            assert_eq!(cfg.axes[i].invert, i % 2 == 0);
+        }
+        for i in 0..16 {
+            assert_eq!(cfg.buttons[i].ch, (i * 3) % 16);
+            assert_eq!(cfg.buttons[i].th, 1000 + i as u16 * 10);
+        }
+        assert_eq!(cfg.deadband, 9);
+        assert!(cfg.smoothing);
+        assert_eq!(cfg.cutoff_hz, 17.5);
+    }
+
+    #[test]
+    fn parse_map_json_defaults_optional_fields() {
+        let mut base = DEFAULT_CONFIG;
+        // Previous calibration/mapping must not leak into omitted fields.
+        base.axes[0].min = 300;
+        base.axes[0].max = 1400;
+        base.axes[0].invert = true;
+        base.buttons[0].th = 1800;
+        let json = "{\"a0\":2,\"a1\":3,\"a2\":4,\"a3\":5,\"a4\":6,\"a5\":7,\"b0\":0,\"b1\":1,\"b2\":2,\"b3\":3,\"b4\":4,\"b5\":5,\"b6\":6,\"b7\":7,\"b8\":8,\"b9\":9,\"b10\":10,\"b11\":11,\"b12\":12,\"b13\":13,\"b14\":14,\"b15\":15}";
+        let cfg = parse_map_json(json, &base).expect("minimal map");
+        assert_eq!(cfg.axes[0].ch, 2);
+        assert_eq!(cfg.axes[0].min, CRSF_MIN);
+        assert_eq!(cfg.axes[0].max, CRSF_MAX);
+        assert!(!cfg.axes[0].invert);
+        assert_eq!(cfg.buttons[0].ch, 0);
+        assert_eq!(cfg.buttons[0].th, BUTTON_TH);
+    }
+
+    #[test]
+    fn parse_map_json_rejects_bad_payloads() {
+        let full = "{\"a0\":0,\"a1\":1,\"a2\":2,\"a3\":3,\"a4\":4,\"a5\":5,\"b0\":6,\"b1\":7,\"b2\":8,\"b3\":9,\"b4\":10,\"b5\":11,\"b6\":12,\"b7\":13,\"b8\":14,\"b9\":15,\"b10\":6,\"b11\":7,\"b12\":8,\"b13\":9,\"b14\":10,\"b15\":11}";
+        assert!(parse_map_json(full, &DEFAULT_CONFIG).is_ok());
+        assert!(parse_map_json("notjson", &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json("", &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json("{}", &DEFAULT_CONFIG).is_err());
+        // Missing required b15.
+        let mut missing: heapless::String<640> = heapless::String::new();
+        let cut = full.rfind(",\"b15\":11").expect("b15 in fixture");
+        let _ = missing.push_str(&full[..cut]);
+        let _ = missing.push('}');
+        assert!(parse_map_json(&missing, &DEFAULT_CONFIG).is_err());
+        // Trailing garbage.
+        let mut trailing: heapless::String<640> = heapless::String::new();
+        let _ = trailing.push_str(full);
+        let _ = trailing.push_str(" x");
+        assert!(parse_map_json(&trailing, &DEFAULT_CONFIG).is_err());
+        // Append an overriding field at the end of the object.
+        let with_tail = |tail: &str| -> heapless::String<700> {
+            let mut s: heapless::String<700> = heapless::String::new();
+            let _ = s.push_str(&full[..full.len() - 1]);
+            let _ = s.push(',');
+            let _ = s.push_str(tail);
+            let _ = s.push('}');
+            s
+        };
+        // Out-of-range channel / threshold.
+        assert!(parse_map_json(&with_tail("\"a0\":16"), &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json(&with_tail("\"b0\":-1"), &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json(&with_tail("\"t0\":899"), &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json(&with_tail("\"t0\":1901"), &DEFAULT_CONFIG).is_err());
+        // Fork calibration limits: 0..=2047 and min < max.
+        assert!(parse_map_json(&with_tail("\"max0\":2048"), &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json(&with_tail("\"min0\":-1"), &DEFAULT_CONFIG).is_err());
+        assert!(parse_map_json(&with_tail("\"min0\":1811"), &DEFAULT_CONFIG).is_err());
+        // Non-integer values (booleans/strings) are rejected.
+        assert!(parse_map_json(&with_tail("\"inv0\":true"), &DEFAULT_CONFIG).is_err());
+    }
+
+    #[test]
+    fn reset_mapping_matches_upstream_apply_default_mapping() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.axes[0].ch = 9;
+        cfg.axes[0].min = 300;
+        cfg.axes[0].max = 1400;
+        cfg.axes[0].invert = true;
+        cfg.buttons[0] = ButtonCfg { ch: 2, th: 1200 };
+        cfg.deadband = 11;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 12.5;
+        reset_mapping(&mut cfg);
+        for (i, a) in cfg.axes.iter().enumerate() {
+            assert_eq!(a.ch, i);
+        }
+        assert_eq!(cfg.axes[0].min, 300);
+        assert_eq!(cfg.axes[0].max, 1400);
+        assert!(cfg.axes[0].invert);
+        for (i, b) in cfg.buttons.iter().enumerate() {
+            assert_eq!(b.ch, 6 + (i % 10));
+            assert_eq!(b.th, BUTTON_TH);
+        }
+        assert_eq!(cfg.deadband, 11);
+        assert!(cfg.smoothing);
+        assert_eq!(cfg.cutoff_hz, 12.5);
+    }
+
+    // ---- CRSF frame parser ----
+
+    fn pack_crsf_channels(ch: &[u16; 16]) -> [u8; 22] {
+        let mut out = [0u8; 22];
+        for (i, &val) in ch.iter().enumerate() {
+            let val = (val & 0x07FF) as u32;
+            let bit = i * 11;
+            for b in 0..11 {
+                if val & (1 << b) != 0 {
+                    let pos = bit + b;
+                    out[pos / 8] |= 1 << (pos % 8);
+                }
+            }
+        }
+        out
+    }
+
+    fn build_crsf_frame(addr: u8, typ: u8, payload: &[u8]) -> heapless::Vec<u8, 64> {
+        let mut f: heapless::Vec<u8, 64> = heapless::Vec::new();
+        f.push(addr).unwrap();
+        f.push((payload.len() + 2) as u8).unwrap();
+        f.push(typ).unwrap();
+        f.extend_from_slice(payload).unwrap();
+        let crc = crc8_dvb_s2(&f[2..]);
+        f.push(crc).unwrap();
+        f
+    }
+
+    fn rc_test_frame(ch: &[u16; 16]) -> heapless::Vec<u8, 64> {
+        build_crsf_frame(0xC8, CRSF_TYPE_RC_CHANNELS_PACKED, &pack_crsf_channels(ch))
+    }
+
+    fn ls_test_frame(rssi: u8, lq: u8, snr: i8) -> heapless::Vec<u8, 64> {
+        build_crsf_frame(
+            0xC8,
+            CRSF_TYPE_LINK_STATISTICS,
+            &[rssi, 0, lq, snr as u8, 0, 0, 0, 0, 0, 0],
+        )
+    }
+
+    #[test]
+    fn crsf_crc_matches_known_vectors() {
+        let mut rc_zero = [0u8; 23];
+        rc_zero[0] = CRSF_TYPE_RC_CHANNELS_PACKED;
+        assert_eq!(crc8_dvb_s2(&rc_zero), 239);
+        // Vector from the crsf crate's LinkStatistics serialisation test.
+        let ls = [0xC8, 12, 0x14, 16, 19, 99, 151, 1, 2, 3, 8, 88, 148, 252];
+        assert_eq!(crc8_dvb_s2(&ls[2..ls.len() - 1]), 252);
+        let mut p = CrsfParser::new();
+        p.push_bytes(&ls);
+        assert_eq!(
+            p.next_frame(),
+            Some(Ok(CrsfFrame::LinkStatistics { rssi: 16, lq: 99, snr: -105 }))
+        );
+        assert_eq!(p.next_frame(), None);
+    }
+
+    #[test]
+    fn crsf_parser_decodes_packed_channels() {
+        let mut ch = [0u16; 16];
+        for i in 0..16 {
+            ch[i] = ((i * 137 + 11) & 0x7FF) as u16;
+        }
+        ch[0] = 172;
+        ch[1] = 992;
+        ch[2] = 1811;
+        ch[3] = 2047;
+        let frame = rc_test_frame(&ch);
+        assert_eq!(frame.len(), 26);
+        assert_eq!(frame[0], 0xC8);
+        assert_eq!(frame[1], 24);
+        assert_eq!(frame[2], CRSF_TYPE_RC_CHANNELS_PACKED);
+        let mut p = CrsfParser::new();
+        p.push_bytes(&frame);
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(p.next_frame(), None);
+        assert_eq!(p.buffered(), 0);
+    }
+
+    #[test]
+    fn crsf_parser_keeps_frames_after_the_first_in_one_chunk() {
+        // Regression for crsf 2.0.1 `next_raw_packet`, which popped 64 bytes
+        // per packet: RC + LinkStatistics arriving together lost the stats.
+        let ch: [u16; 16] = [992; 16];
+        let mut chunk: heapless::Vec<u8, 128> = heapless::Vec::new();
+        chunk.extend_from_slice(&rc_test_frame(&ch)).unwrap();
+        chunk.extend_from_slice(&ls_test_frame(72, 90, -6)).unwrap();
+        chunk.extend_from_slice(&rc_test_frame(&ch)).unwrap();
+        assert_eq!(chunk.len(), 26 + 14 + 26);
+        let mut p = CrsfParser::new();
+        p.push_bytes(&chunk);
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(
+            p.next_frame(),
+            Some(Ok(CrsfFrame::LinkStatistics { rssi: 72, lq: 90, snr: -6 }))
+        );
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(p.next_frame(), None);
+        assert_eq!(p.buffered(), 0);
+
+        // Same result when the stream is split into arbitrary small chunks.
+        let mut p = CrsfParser::new();
+        let mut got: heapless::Vec<CrsfFrame, 4> = heapless::Vec::new();
+        for &b in chunk.iter() {
+            p.push_bytes(&[b]);
+            while let Some(res) = p.next_frame() {
+                got.push(res.expect("valid frame")).unwrap();
+            }
+        }
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1], CrsfFrame::LinkStatistics { rssi: 72, lq: 90, snr: -6 });
+    }
+
+    #[test]
+    fn crsf_parser_resyncs_after_noise_and_bad_crc() {
+        let ch: [u16; 16] = [1500; 16];
+        let good = rc_test_frame(&ch);
+
+        // Partial frame: nothing until the remaining bytes arrive.
+        let mut p = CrsfParser::new();
+        p.push_bytes(&good[..10]);
+        assert_eq!(p.next_frame(), None);
+        assert_eq!(p.buffered(), 10);
+        p.push_bytes(&good[10..]);
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(p.buffered(), 0);
+
+        // Noise prefix from the harness' "noisy_good" mode (contains a fake
+        // sync byte 0xC8 with an invalid length byte 0xFF), then the frame.
+        let mut noisy: heapless::Vec<u8, 128> = heapless::Vec::new();
+        noisy.extend_from_slice(&[0x00, 0xFF, 0xC8, 0xFF, 0x12]).unwrap();
+        noisy.extend_from_slice(&good).unwrap();
+        let mut p = CrsfParser::new();
+        p.push_bytes(&noisy);
+        assert_eq!(p.next_frame(), Some(Err(())));
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(p.next_frame(), None);
+
+        // A complete frame with a corrupt CRC is rejected byte-wise and the
+        // following valid frame still parses (the bad frame's leftover bytes
+        // may produce further Err reports while resyncing).
+        let mut bad = ls_test_frame(10, 20, 3);
+        bad[3] = 0x11; // break CRC
+        let mut chunk: heapless::Vec<u8, 128> = heapless::Vec::new();
+        chunk.extend_from_slice(&bad).unwrap();
+        chunk.extend_from_slice(&good).unwrap();
+        let mut p = CrsfParser::new();
+        p.push_bytes(&chunk);
+        let mut errors = 0;
+        let mut parsed = 0;
+        loop {
+            match p.next_frame() {
+                None => break,
+                Some(Err(())) => errors += 1,
+                Some(Ok(frame)) => {
+                    parsed += 1;
+                    assert_eq!(frame, CrsfFrame::RcChannels(ch));
+                }
+            }
+        }
+        assert!(errors >= 1, "corrupt CRC must be reported");
+        assert_eq!(parsed, 1, "the valid frame after the corrupt one must parse");
+        assert_eq!(p.buffered(), 0);
+    }
+
+    #[test]
+    fn crsf_parser_skips_unknown_types_and_bad_lengths() {
+        let ch: [u16; 16] = [1234; 16];
+        let mut p = CrsfParser::new();
+        // Invalid length bytes: too short (0, 1) and too long (63).
+        for bad_len in [0u8, 1, 63] {
+            p.push_bytes(&[0xC8, bad_len, 0x16, 0, 0]);
+            assert_eq!(p.next_frame(), Some(Err(())));
+            p.consume(p.buffered());
+        }
+        // Unknown but well-formed frame type is skipped as Other, and the
+        // following RC frame still parses.
+        let other = build_crsf_frame(0xC8, 0x29, &[1, 2, 3, 4]);
+        let mut chunk: heapless::Vec<u8, 128> = heapless::Vec::new();
+        chunk.extend_from_slice(&other).unwrap();
+        chunk.extend_from_slice(&rc_test_frame(&ch)).unwrap();
+        p.push_bytes(&chunk);
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::Other(0x29))));
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
+        assert_eq!(p.next_frame(), None);
+        // Known type with an unexpected payload size is ignored as Other.
+        let short_rc = build_crsf_frame(0xC8, CRSF_TYPE_RC_CHANNELS_PACKED, &[0; 10]);
+        p.push_bytes(&short_rc);
+        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::Other(CRSF_TYPE_RC_CHANNELS_PACKED))));
     }
 }

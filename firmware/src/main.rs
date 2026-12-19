@@ -1,11 +1,16 @@
-//! CRSF -> USB HID gamepad — independent Rust fork (embassy / RP2040).
+//! CRSF -> USB HID gamepad вЂ” independent Rust fork (embassy / RP2040).
 //!
 //! This is a separate fork, not a new upstream version:
 //!   * composite USB: CDC-ACM CLI + HID gamepad (6x16-bit axes, 32 buttons)
-//!   * CRSF parsing via the `crsf` crate, single writer, no mutex/timeout dance
+//!   * CRSF framing in `crsf-core` (RcChannelsPacked + LinkStatistics), single
+//!     writer, no mutex/timeout dance; replaces the `crsf` 2.0.1 crate, whose
+//!     parser popped 64 bytes per packet and dropped frames/stats after packet 1
 //!   * timer-driven 1 kHz HID cadence, measured jitter, protocol-correct failsafe
 //!   * config (axes/buttons/deadband/PT1 smoothing) persisted in the last two flash sectors
-//!   * CLI compatible with the companion app: status/channels/map/config/save
+//!   * CLI: fork-native JSON setters (`app set ...` + `app save`) and
+//!     upstream-compatible commands (ack + auto-save): `app set map`, two/three
+//!     argument `app set axis/button`, `app set defaults`, `app sub telemetry`,
+//!     `app unsub`, `exit`, `get ...`, upstream-style extended `status`
 //!   * `serialpassthrough` raw bridge for ELRS/Betaflight configurator workflows
 //!   * status LEDs: WS2812 on GP16 (upstream colors/brightness) + GP25 link LED
 //!
@@ -20,8 +25,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crsf_core::{
     build_report_smoothed, config_json, cutoff_tenths, decode_config, encode_config, map_json,
-    parse_passthrough_baud, status_json, status_led_color, Channels, Config, LedColor, Metrics,
-    Smoother, CUTOFF_MAX_HZ, CUTOFF_MIN_HZ, DEFAULT_CONFIG, PROTO,
+    parse_map_json, parse_passthrough_baud, reset_mapping, status_json, status_led_color, Channels,
+    Config, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats, Smoother, CUTOFF_MAX_HZ,
+    CUTOFF_MIN_HZ, DEFAULT_CONFIG, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -112,11 +118,66 @@ static HID_HZ: AtomicU32 = AtomicU32::new(0);
 static HID_JITTER_MAX_US: AtomicU32 = AtomicU32::new(0);
 static HID_MISSED_TICKS: AtomicU32 = AtomicU32::new(0);
 
+// Upstream-compatible runtime metrics (atomically published by the tasks).
+static PACKET_RATE_HZ: AtomicU32 = AtomicU32::new(0);
+static LOOP0_HZ: AtomicU32 = AtomicU32::new(0);
+static LOOP1_HZ: AtomicU32 = AtomicU32::new(0);
+/// UART read iterations with data; sampled once per second by `hid_task`.
+static LOOP1_COUNT: AtomicU32 = AtomicU32::new(0);
+static PROCESS_AVG_US: AtomicU32 = AtomicU32::new(0);
+static PROCESS_P95_US: AtomicU32 = AtomicU32::new(0);
+static PROCESS_MAX_US: AtomicU32 = AtomicU32::new(0);
+static TRANSPORT_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+static TRANSPORT_MAX_BUFFERED: AtomicU32 = AtomicU32::new(0);
+
+/// Latest CRSF LinkStatistics (0x14) snapshot; `LAST_RF_MS` is the receive time.
+static RF_RSSI: AtomicU32 = AtomicU32::new(0);
+static RF_LQ: AtomicU32 = AtomicU32::new(0);
+static RF_SNR: AtomicU32 = AtomicU32::new(0);
+static LAST_RF_MS: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
+
+extern "C" {
+    /// Linker symbol: end of `.bss`, start of free RAM below the stack.
+    static __ebss: u32;
+}
+
+/// Free RAM between `.bss` and the current main stack pointer. The fork has no
+/// heap, so this is the closest equivalent of upstream's `getFreeHeap()`.
+fn mem_free() -> u32 {
+    let sp = cortex_m::register::msp::read();
+    let bss_end = core::ptr::addr_of!(__ebss) as u32;
+    sp.saturating_sub(bss_end)
+}
+
 fn metrics() -> Metrics {
+    let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
+    let rf_ms = LAST_RF_MS.load(Ordering::Acquire);
+    let rf_age_ms = if rf_ms == 0xFFFF_FFFF {
+        None
+    } else {
+        Some(now_ms.wrapping_sub(rf_ms) as u64)
+    };
     Metrics {
         hid_hz: HID_HZ.load(Ordering::Relaxed),
         jitter_max_us: HID_JITTER_MAX_US.load(Ordering::Relaxed),
         missed_ticks: HID_MISSED_TICKS.load(Ordering::Relaxed),
+        uptime_ms: now_ms,
+        passthrough: PT_ACTIVE.load(Ordering::Relaxed),
+        packet_rate_hz: PACKET_RATE_HZ.load(Ordering::Relaxed),
+        rf: RfStats {
+            rssi: RF_RSSI.load(Ordering::Relaxed) as u8,
+            lq: RF_LQ.load(Ordering::Relaxed) as u8,
+            snr: RF_SNR.load(Ordering::Relaxed) as u8 as i8,
+            age_ms: rf_age_ms,
+        },
+        loop0_hz: LOOP0_HZ.load(Ordering::Relaxed),
+        loop1_hz: LOOP1_HZ.load(Ordering::Relaxed),
+        process_avg_us: PROCESS_AVG_US.load(Ordering::Relaxed),
+        process_p95_us: PROCESS_P95_US.load(Ordering::Relaxed),
+        process_max_us: PROCESS_MAX_US.load(Ordering::Relaxed),
+        transport_overflow: TRANSPORT_OVERFLOW.load(Ordering::Relaxed),
+        transport_max_buffered: TRANSPORT_MAX_BUFFERED.load(Ordering::Relaxed),
+        mem_free: mem_free(),
     }
 }
 
@@ -295,7 +356,9 @@ async fn run_passthrough(uart: &mut BufferedUart, baud: u32) -> ! {
 
 #[embassy_executor::task]
 async fn uart_task(mut uart: BufferedUart) -> ! {
-    let mut parser = crsf::PacketParser::<256>::new();
+    // In-fork CRSF framer (crsf-core): parses every frame in a UART read and
+    // keeps LinkStatistics; the crsf 2.0.1 crate dropped bytes after packet 1.
+    let mut parser = CrsfParser::new();
     let mut buf = [0u8; 64];
     let mut frames: u32 = 0;
 
@@ -313,31 +376,53 @@ async fn uart_task(mut uart: BufferedUart) -> ! {
             Either::First(Ok(n)) => n,
             Either::First(Err(_)) => {
                 warn!("uart error");
+                TRANSPORT_OVERFLOW.store(
+                    TRANSPORT_OVERFLOW.load(Ordering::Relaxed).wrapping_add(1),
+                    Ordering::Relaxed,
+                );
                 Timer::after_millis(10).await;
                 continue;
             }
             Either::Second(baud) => run_passthrough(&mut uart, baud).await,
         };
 
+        // Upstream counts core1 loop iterations that drained UART data.
+        LOOP1_COUNT.store(
+            LOOP1_COUNT.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        let cur_max = TRANSPORT_MAX_BUFFERED.load(Ordering::Relaxed);
+        if (n as u32) > cur_max {
+            TRANSPORT_MAX_BUFFERED.store(n as u32, Ordering::Relaxed);
+        }
+
         parser.push_bytes(&buf[..n]);
-        while let Some(res) = parser.next_packet() {
+        while let Some(res) = parser.next_frame() {
             match res {
-                Ok((_dest, crsf::Packet::RcChannels(rc))) => {
+                Ok(CrsfFrame::RcChannels(ch)) => {
                     frames = frames.wrapping_add(1);
                     let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
                     LAST_PACKET_MS.store(now_ms, Ordering::Relaxed);
                     CHANNELS.lock(|cell| {
                         let mut snap = cell.get();
-                        snap.ch = rc.0;
+                        snap.ch = ch;
                         snap.packets = snap.packets.wrapping_add(1);
                         cell.set(snap);
                     });
                     if frames % 1000 == 0 {
-                        info!("crsf: {} frames, ch0={}", frames, rc.0[0]);
+                        info!("crsf: {} frames, ch0={}", frames, ch[0]);
                     }
                 }
-                Ok(_) => {}
-                Err(_) => trace!("crsf parse error"),
+                Ok(CrsfFrame::LinkStatistics { rssi, lq, snr }) => {
+                    // Publish data before the timestamp (Release/Acquire pair in metrics()).
+                    RF_RSSI.store(rssi as u32, Ordering::Relaxed);
+                    RF_LQ.store(lq as u32, Ordering::Relaxed);
+                    RF_SNR.store(snr as u8 as u32, Ordering::Relaxed);
+                    let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
+                    LAST_RF_MS.store(now_ms, Ordering::Release);
+                }
+                Ok(CrsfFrame::Other(_)) => {}
+                Err(()) => trace!("crsf parse error"),
             }
         }
     }
@@ -369,8 +454,13 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
     let mut last = Instant::now();
     let mut window_start = Instant::now();
     let mut window_count: u32 = 0;
+    let mut window_loops: u32 = 0;
     let mut window_jitter: u32 = 0;
     let mut window_missed: u32 = 0;
+    let mut last_packets: u32 = 0;
+    let mut process_samples = [0u32; 64];
+    let mut process_idx: usize = 0;
+    let mut process_count: usize = 0;
     let mut smoother = Smoother::new();
 
     loop {
@@ -378,6 +468,7 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
         Timer::at(next).await;
 
         let now = Instant::now();
+        window_loops += 1;
         let dt_us = (now - last).as_micros() as u32;
         let dt_s = dt_us as f32 / 1_000_000.0;
         last = now;
@@ -386,9 +477,19 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
         }
         window_jitter = window_jitter.max(dt_us);
 
+        // Upstream `process_*_us` measures the axis/button processing time per
+        // sample; here it is snapshot + PT1 + HID report construction (the
+        // blocking USB write is excluded so host polling does not skew it).
+        let t0 = Instant::now();
         let snap = snapshot();
         let cfg = config();
         let report = build_report_smoothed(&snap, &cfg, &mut smoother, dt_s);
+        let proc_us = (Instant::now() - t0).as_micros() as u32;
+        process_samples[process_idx] = proc_us;
+        process_idx = (process_idx + 1) % process_samples.len();
+        if process_count < process_samples.len() {
+            process_count += 1;
+        }
 
         if hid.write(&report).await.is_ok() {
             window_count += 1;
@@ -398,11 +499,47 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
             HID_HZ.store(window_count, Ordering::Relaxed);
             HID_JITTER_MAX_US.store(window_jitter, Ordering::Relaxed);
             HID_MISSED_TICKS.store(window_missed, Ordering::Relaxed);
+
+            // Upstream-compatible runtime stats, refreshed once per second.
+            PACKET_RATE_HZ.store(snap.packets.wrapping_sub(last_packets), Ordering::Relaxed);
+            last_packets = snap.packets;
+            LOOP0_HZ.store(window_loops, Ordering::Relaxed);
+            LOOP1_HZ.store(LOOP1_COUNT.load(Ordering::Relaxed), Ordering::Relaxed);
+            LOOP1_COUNT.store(0, Ordering::Relaxed);
+            if process_count > 0 {
+                let mut sorted = [0u32; 64];
+                let mut sum: u32 = 0;
+                let mut maxv: u32 = 0;
+                for i in 0..process_count {
+                    let v = process_samples[i];
+                    sorted[i] = v;
+                    sum = sum.wrapping_add(v);
+                    if v > maxv {
+                        maxv = v;
+                    }
+                }
+                // Insertion sort of at most 64 small integers, once per second.
+                for i in 1..process_count {
+                    let v = sorted[i];
+                    let mut j = i;
+                    while j > 0 && sorted[j - 1] > v {
+                        sorted[j] = sorted[j - 1];
+                        j -= 1;
+                    }
+                    sorted[j] = v;
+                }
+                let p95_idx = (process_count - 1) * 95 / 100;
+                PROCESS_AVG_US.store(sum / process_count as u32, Ordering::Relaxed);
+                PROCESS_P95_US.store(sorted[p95_idx], Ordering::Relaxed);
+                PROCESS_MAX_US.store(maxv, Ordering::Relaxed);
+            }
+
             info!(
                 "hid: {} Hz, max jitter {} us, missed {}",
                 window_count, window_jitter, window_missed
             );
             window_count = 0;
+            window_loops = 0;
             window_jitter = 0;
             window_missed = 0;
             window_start = now;
@@ -460,6 +597,13 @@ async fn reply(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, s: &str) {
             break;
         }
     }
+}
+
+/// Newline-terminated JSON reply; the companion app / Web Serial splits
+/// incoming messages on `\n` (upstream uses `Serial.println`).
+async fn reply_json(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, s: &str) {
+    reply(cdc, s).await;
+    reply(cdc, "\n").await;
 }
 
 async fn reply_error(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, msg: &str) {
@@ -613,11 +757,136 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Telemetry push subscription (`app sub telemetry <ms>` / `app unsub`).
+struct TelemetrySub {
+    interval_ms: Option<u32>,
+    next: Option<Instant>,
+}
+
+impl TelemetrySub {
+    fn clear(&mut self) {
+        self.interval_ms = None;
+        self.next = None;
+    }
+}
+
+/// Apply an upstream-format mutation and persist it immediately (upstream CLI
+/// commands auto-save; the fork's native `app set ...` keeps manual `app save`).
+async fn apply_and_save(
+    cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
+    flash: &mut CfgFlash,
+    cfg: Config,
+    ack: &str,
+) {
+    set_config(cfg);
+    let seq = CONFIG_SEQ.load(Ordering::Relaxed);
+    match save_config(flash, &cfg, seq) {
+        Ok(new_seq) => {
+            CONFIG_SEQ.store(new_seq, Ordering::Relaxed);
+            reply(cdc, ack).await;
+        }
+        Err(_) => reply_error(cdc, "flash_write_failed").await,
+    }
+}
+
+fn is_native_axis_field(s: &str) -> bool {
+    matches!(s, "ch" | "min" | "max" | "invert")
+}
+
+fn is_native_button_field(s: &str) -> bool {
+    matches!(s, "ch" | "th")
+}
+
+/// Upstream `app set axis <idx> <ch>` (2 args) vs fork-native
+/// `app set axis <idx> ch|min|max|invert <value>` (qualified field keyword).
+async fn handle_set_axis(
+    cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
+    flash: &mut CfgFlash,
+    line: &str,
+) {
+    let rest = &line["app set axis ".len()..];
+    let mut it = rest.split_whitespace();
+    let first = it.next();
+    let second = it.next();
+    if let (Some(idx_s), Some(second)) = (first, second) {
+        if is_native_axis_field(second) {
+            match apply_set(line) {
+                Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
+                Err(msg) => reply_error(cdc, msg).await,
+            }
+            return;
+        }
+        // Upstream syntax: app set axis <idx> <ch>; auto-saves and acks.
+        match (idx_s.parse::<i32>(), second.parse::<i32>()) {
+            (Ok(idx), Ok(ch)) if (0..6).contains(&idx) && (0..16).contains(&ch) => {
+                let mut cfg = config();
+                cfg.axes[idx as usize].ch = ch as usize;
+                apply_and_save(cdc, flash, cfg, "{\"type\":\"ack\",\"set\":\"axis\"}\n").await;
+            }
+            _ => reply_error(cdc, "invalid_axis_or_channel").await,
+        }
+    } else {
+        reply_error(cdc, "bad_format").await;
+    }
+}
+
+/// Upstream `app set button <idx> <ch> <th>` (3 args) vs fork-native
+/// `app set button <idx> ch|th <value>` (qualified field keyword).
+async fn handle_set_button(
+    cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
+    flash: &mut CfgFlash,
+    line: &str,
+) {
+    let rest = &line["app set button ".len()..];
+    let mut it = rest.split_whitespace();
+    let first = it.next();
+    let second = it.next();
+    if let (Some(idx_s), Some(second)) = (first, second) {
+        if is_native_button_field(second) {
+            match apply_set(line) {
+                Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
+                Err(msg) => reply_error(cdc, msg).await,
+            }
+            return;
+        }
+        let third = it.next();
+        match third {
+            None => reply_error(cdc, "bad_format").await,
+            Some(th_s) => {
+                // Upstream threshold range is 900..=1900 (narrower than the
+                // fork-native `th` range of 0..=2047).
+                match (
+                    idx_s.parse::<i32>(),
+                    second.parse::<i32>(),
+                    th_s.parse::<i32>(),
+                ) {
+                    (Ok(idx), Ok(ch), Ok(th))
+                        if (0..16).contains(&idx)
+                            && (0..16).contains(&ch)
+                            && (900..=1900).contains(&th) =>
+                    {
+                        let mut cfg = config();
+                        cfg.buttons[idx as usize].ch = ch as usize;
+                        cfg.buttons[idx as usize].th = th as u16;
+                        apply_and_save(cdc, flash, cfg, "{\"type\":\"ack\",\"set\":\"button\"}\n")
+                            .await;
+                    }
+                    _ => reply_error(cdc, "invalid_button_mapping").await,
+                }
+            }
+        }
+    } else {
+        reply_error(cdc, "bad_format").await;
+    }
+}
+
 async fn handle_line(
     cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
     line: &str,
     flash: &mut CfgFlash,
+    sub: &mut TelemetrySub,
 ) {
+    let line = line.trim();
     match line {
         "app ping" => reply(cdc, "{\"type\":\"pong\"}\n").await,
         "app get proto" => {
@@ -629,21 +898,21 @@ async fn handle_line(
             let snap = snapshot();
             let cfg = config();
             let s = status_json(&snap, &metrics(), &cfg, false);
-            reply(cdc, s.as_str()).await
+            reply_json(cdc, s.as_str()).await
         }
         "app get channels" => {
             let snap = snapshot();
             let cfg = config();
             let s = status_json(&snap, &metrics(), &cfg, true);
-            reply(cdc, s.as_str()).await
+            reply_json(cdc, s.as_str()).await
         }
         "app get map" => {
             let s = map_json(&config());
-            reply(cdc, s.as_str()).await
+            reply_json(cdc, s.as_str()).await
         }
         "app get config" => {
             let s = config_json(&config(), CONFIG_SEQ.load(Ordering::Relaxed));
-            reply(cdc, s.as_str()).await
+            reply_json(cdc, s.as_str()).await
         }
         "app save" => {
             let cfg = config();
@@ -673,6 +942,20 @@ async fn handle_line(
             embassy_rp::rom_data::reset_to_usb_boot(0, 0);
         }
         "version" => reply(cdc, "Betaflight / RP2040-CRSF-RS (fork) 0.2.0\r\n").await,
+        // Upstream: `exit` is an alias for `reboot` with plain text output.
+        "exit" => {
+            reply(cdc, "Rebooting...\r\n").await;
+            Timer::after_millis(50).await;
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+        // Upstream CLI answers Betaflight-style `get <name>` queries in text.
+        _ if line.starts_with("get ") => {
+            if line.contains("serialrx_provider") {
+                reply(cdc, "serialrx_provider = CRSF\r\n").await
+            } else {
+                reply(cdc, "OK\r\n").await
+            }
+        }
         "set smoothing on" => {
             let mut cfg = config();
             cfg.smoothing = true;
@@ -701,7 +984,47 @@ async fn handle_line(
                 Err(msg) => reply_error(cdc, msg).await,
             }
         }
-        "exit" => reply(cdc, "{\"type\":\"error\",\"msg\":\"not_in_fork\"}\n").await,
+        // ---- upstream CLI compatibility (ack + immediate auto-save) ----
+        _ if line.starts_with("app sub telemetry ") => {
+            // Upstream parses with toInt() (garbage -> 0) and clamps 50..2000.
+            let raw = line["app sub telemetry ".len()..].trim();
+            let parsed: i64 = raw.parse().unwrap_or(0);
+            let interval = parsed.clamp(50, 2000) as u32;
+            sub.interval_ms = Some(interval);
+            sub.next = Some(Instant::now());
+            let mut s: heapless::String<96> = heapless::String::new();
+            let _ = write!(
+                s,
+                "{{\"type\":\"ack\",\"stream\":\"telemetry\",\"interval_ms\":{}}}\n",
+                interval
+            );
+            reply(cdc, s.as_str()).await
+        }
+        "app unsub" => {
+            sub.clear();
+            reply(cdc, "{\"type\":\"ack\",\"stream\":\"off\"}\n").await
+        }
+        "app set defaults" => {
+            let mut cfg = config();
+            reset_mapping(&mut cfg);
+            apply_and_save(cdc, flash, cfg, "{\"type\":\"ack\",\"set\":\"defaults\"}\n").await
+        }
+        _ if line.starts_with("app set map ") => {
+            let json = &line["app set map ".len()..];
+            match parse_map_json(json, &config()) {
+                Ok(cfg) => {
+                    apply_and_save(cdc, flash, cfg, "{\"type\":\"ack\",\"set\":\"map\"}\n").await
+                }
+                Err(()) => reply_error(cdc, "bad_map_json").await,
+            }
+        }
+        _ if line.starts_with("app set axis ") => {
+            handle_set_axis(cdc, flash, line).await
+        }
+        _ if line.starts_with("app set button ") => {
+            handle_set_button(cdc, flash, line).await
+        }
+        // ---- fork-native setters: JSON ok + explicit `app save` ----
         _ if line.starts_with("app set ") => match apply_set(line) {
             Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
             Err(msg) => reply_error(cdc, msg).await,
@@ -724,45 +1047,75 @@ async fn cli_task(
     mut cdc: CdcAcmClass<'static, Driver<'static, USB>>,
     mut flash: CfgFlash,
 ) -> ! {
-    let mut line: heapless::String<256> = heapless::String::new();
+    // Upstream's own 256-byte cap truncates companion-web `app set map`
+    // payloads (~540 bytes); the fork buffer accepts the whole compact map.
+    let mut line: heapless::String<1024> = heapless::String::new();
     let mut buf = [0u8; 64];
+    let mut sub = TelemetrySub { interval_ms: None, next: None };
 
     loop {
         cdc.wait_connection().await;
         info!("cdc: host connected");
-        let n = match cdc.read_packet(&mut buf).await {
-            Ok(n) => n,
-            Err(_) => {
-                Timer::after_millis(10).await;
-                continue;
-            }
-        };
-        for &b in &buf[..n] {
-            match b {
-                b'\r' | b'\n' => {
-                    if !line.is_empty() {
-                        if line.starts_with("serialpassthrough") {
-                            match parse_passthrough_baud(line.as_str()) {
-                                Ok(baud) => {
-                                    // Same text as the C++ upstream so ELRS
-                                    // Configurator's Betaflight passthrough flow works.
-                                    reply(&mut cdc, "Entering Passthrough mode...\r\n").await;
-                                    PT_ACTIVE.store(true, Ordering::Relaxed);
-                                    ENTER_PT.signal(baud);
-                                    passthrough_bridge(cdc).await;
-                                }
-                                Err(msg) => reply_error(&mut cdc, msg).await,
-                            }
-                        } else {
-                            handle_line(&mut cdc, line.as_str(), &mut flash).await;
-                        }
-                        line.clear();
+        sub.clear();
+        line.clear();
+        loop {
+            // While telemetry is subscribed, wait for host input and the next
+            // push deadline at the same time; otherwise block on host input.
+            let pkt = if sub.interval_ms.is_some() {
+                let deadline = sub.next.unwrap_or_else(Instant::now);
+                match select(cdc.read_packet(&mut buf), Timer::at(deadline)).await {
+                    Either::First(res) => Some(res),
+                    Either::Second(()) => None,
+                }
+            } else {
+                Some(cdc.read_packet(&mut buf).await)
+            };
+            let n = match pkt {
+                None => {
+                    // Push `status` including raw channels, like upstream's
+                    // printJsonStatus(true) in gamepad mode.
+                    let snap = snapshot();
+                    let cfg = config();
+                    let s = status_json(&snap, &metrics(), &cfg, true);
+                    reply_json(&mut cdc, s.as_str()).await;
+                    if let Some(ms) = sub.interval_ms {
+                        sub.next = Some(Instant::now() + Duration::from_millis(ms as u64));
                     }
+                    continue;
                 }
-                b if line.len() < line.capacity() => {
-                    let _ = line.push(b as char);
+                Some(Ok(n)) => n,
+                Some(Err(_)) => {
+                    Timer::after_millis(10).await;
+                    break;
                 }
-                _ => {}
+            };
+            for &b in &buf[..n] {
+                match b {
+                    b'\r' | b'\n' => {
+                        if !line.is_empty() {
+                            if line.starts_with("serialpassthrough") {
+                                match parse_passthrough_baud(line.as_str()) {
+                                    Ok(baud) => {
+                                        // Same text as the C++ upstream so ELRS
+                                        // Configurator's Betaflight passthrough flow works.
+                                        reply(&mut cdc, "Entering Passthrough mode...\r\n").await;
+                                        PT_ACTIVE.store(true, Ordering::Relaxed);
+                                        ENTER_PT.signal(baud);
+                                        passthrough_bridge(cdc).await;
+                                    }
+                                    Err(msg) => reply_error(&mut cdc, msg).await,
+                                }
+                            } else {
+                                handle_line(&mut cdc, line.as_str(), &mut flash, &mut sub).await;
+                            }
+                            line.clear();
+                        }
+                    }
+                    b if line.len() < line.capacity() => {
+                        let _ = line.push(b as char);
+                    }
+                    _ => {}
+                }
             }
         }
     }

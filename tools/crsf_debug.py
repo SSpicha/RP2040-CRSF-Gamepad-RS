@@ -32,6 +32,7 @@ BUTTON_TH = 1500
 BUTTON_CH = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7, 8, 9, 10, 11]
 ADDR_CONTROLLER = 0xC8
 TYPE_RC_CHANNELS_PACKED = 0x16
+TYPE_LINK_STATISTICS = 0x14
 
 
 def crc8(data: bytes) -> int:
@@ -73,6 +74,15 @@ def rc_frame(chs, addr=ADDR_CONTROLLER) -> bytes:
     body = bytes([TYPE_RC_CHANNELS_PACKED]) + pack_channels(chs)
     length = len(body) + 1  # type + payload + crc
     assert length == 24
+    return bytes([addr, length]) + body + bytes([crc8(body)])
+
+
+def link_stats_frame(rssi=72, lq=90, snr=-6, addr=ADDR_CONTROLLER) -> bytes:
+    """CRSF LinkStatistics (0x14) frame, 10-byte payload like crsf 2.0.1."""
+    payload = bytes([rssi & 0xFF, 0, lq & 0xFF, snr & 0xFF, 0, 0, 0, 0, 0, 0])
+    body = bytes([TYPE_LINK_STATISTICS]) + payload
+    length = len(body) + 1  # type + payload + crc = 12
+    assert length == 12
     return bytes([addr, length]) + body + bytes([crc8(body)])
 
 
@@ -281,6 +291,7 @@ class Sim:
         self.ch = [CRSF_CENTER] * 16
         self.mode = "good"   # good | badcrc | silent | noisy_good
         self.rate_hz = rate_hz
+        self.rf = None       # None or (rssi, lq, snr) for LinkStatistics frames
         self.frames = 0
         self.stop = False
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -302,15 +313,22 @@ class Sim:
         with self.lock:
             self.rate_hz = hz
 
+    def set_rf(self, rssi=None, lq=0, snr=0):
+        with self.lock:
+            self.rf = None if rssi is None else (rssi, lq, snr)
+
     def _run(self):
-        nxt = time.monotonic()
+        # perf_counter, not monotonic: time.monotonic() on Windows is
+        # GetTickCount64 (15.6 ms resolution) and would cap the stream at ~64 Hz.
+        nxt = time.perf_counter()
         while not self.stop:
             with self.lock:
                 rate = self.rate_hz
                 mode = self.mode
                 ch = list(self.ch)
+                rf = self.rf
             period = 1.0 / rate
-            now = time.monotonic()
+            now = time.perf_counter()
             if now < nxt:
                 time.sleep(min(nxt - now, 0.002))
                 continue
@@ -326,6 +344,8 @@ class Sim:
                 frame = bytes([0x00, 0xFF, 0xC8, 0xFF, 0x12]) + frame
             try:
                 self.ser.write(frame)
+                if rf is not None:
+                    self.ser.write(link_stats_frame(*rf))
             except Exception:
                 pass
             self.frames += 1
@@ -406,6 +426,11 @@ def run_tests(sim_port, pico_port, selftest_only=False):
         r.check("frame is 26 bytes, addr C8, len 24, type 16",
                 len(f) == 26 and f[0] == 0xC8 and f[1] == 24 and f[2] == 0x16)
         r.check("frame crc valid", crc8(f[2:25]) == f[25])
+        ls = link_stats_frame(72, 90, -6)
+        r.check("link stats frame: 14 bytes, addr C8, len 12, type 14, rssi/lq/snr, crc",
+                len(ls) == 14 and ls[0] == 0xC8 and ls[1] == 12 and ls[2] == 0x14
+                and ls[3] == 72 and ls[5] == 90 and ls[6] == 0xFA
+                and crc8(ls[2:13]) == ls[13])
         r.check("expected_axis matches C++ semantics",
                 expected_axis(994) == 0 and expected_axis(995) == 159
                 and expected_axis(1811) == 32767 and expected_axis(172) == -32767
@@ -916,7 +941,331 @@ def run_tests(sim_port, pico_port, selftest_only=False):
             f"s={cfg3.get('smoothing')} c={cfg3.get('cutoff_hz')} saved={saved2}")
     neutral(); settle(150)
 
-    sim.set_mode("good"); neutral()
+    # ---------------------------------------------------------------- 14
+    print("\n== 14. upstream extended status, RF LinkStatistics, telemetry subscription ==")
+    sim.set_mode("good"); sim.set_rate(150); neutral()
+    pat2 = [300 + i * 100 for i in range(16)]
+    sim.set_channels(pat2)
+    sim.set_rf(72, 90, -6)
+    settle(1300)
+    st = pico.json("app get status")
+    upstream_keys = (
+        "type", "proto", "uptime_ms", "mode", "link_active", "packet_rate_hz",
+        "last_packet_age_ms", "link_quality_pct", "rf_stats_valid", "rf_lq_pct",
+        "rf_uplink_rssi_dbm", "rf_uplink_snr_db", "rf_stats_age_ms", "smoothing",
+        "cutoff_hz", "deadband", "loop0_hz", "loop1_hz", "process_avg_us",
+        "process_p95_us", "process_max_us", "transport_overflow",
+        "transport_max_buffered", "mem_free",
+    )
+    missing = sorted(k for k in upstream_keys if k not in st)
+    r.check("status includes all 24 upstream companion keys", not missing, f"missing={missing}")
+    r.check("status keeps fork metrics (packets, hid_*)",
+            all(k in st for k in ("packets", "hid_hz", "hid_jitter_max_us", "hid_missed_ticks")),
+            str(sorted(st.keys())))
+    r.check("status mode/uptime/runtime metrics populated",
+            st.get("mode") == "gamepad" and st.get("uptime_ms", 0) > 0
+            and 850 <= st.get("loop0_hz", 0) <= 1150 and st.get("loop1_hz", 0) > 50
+            and 0 <= st.get("process_avg_us", -1) <= st.get("process_p95_us", -1) <= st.get("process_max_us", -1) <= 5000
+            and st.get("mem_free", 0) > 10000,
+            f"up={st.get('uptime_ms')} loop0={st.get('loop0_hz')} loop1={st.get('loop1_hz')} "
+            f"proc={st.get('process_avg_us')}/{st.get('process_p95_us')}/{st.get('process_max_us')} "
+            f"mem={st.get('mem_free')}")
+    ov, mb = st.get("transport_overflow"), st.get("transport_max_buffered")
+    # Cumulative: a blocking flash erase can cause a UART RX overrun error,
+    # so overflow may be a small non-zero count.
+    r.check("status transport counters numeric",
+            isinstance(ov, int) and not isinstance(ov, bool) and 0 <= ov < 1000
+            and isinstance(mb, int) and not isinstance(mb, bool) and 0 < mb <= 1024,
+            f"overflow={ov} max_buf={mb}")
+    r.check("status packet_rate_hz ~150 at 150 Hz stream",
+            110 <= st.get("packet_rate_hz", 0) <= 190, str(st.get("packet_rate_hz")))
+    r.check("RF LinkStatistics parsed into status",
+            st.get("rf_stats_valid") is True and st.get("rf_lq_pct") == 90
+            and st.get("rf_uplink_rssi_dbm") == -72 and st.get("rf_uplink_snr_db") == -6
+            and 0 <= st.get("rf_stats_age_ms", 9999) < 500,
+            f"valid={st.get('rf_stats_valid')} lq={st.get('rf_lq_pct')} rssi={st.get('rf_uplink_rssi_dbm')} "
+            f"snr={st.get('rf_uplink_snr_db')} age={st.get('rf_stats_age_ms')}")
+    r.check("link_quality_pct follows RF LQ formula (LQ - age*0.02)",
+            84 <= st.get("link_quality_pct", -1) <= 90, str(st.get("link_quality_pct")))
+    st_b = pico.json("app get status")
+    r.check("uptime_ms grows between queries", st_b.get("uptime_ms", 0) > st.get("uptime_ms", 0),
+            f"{st.get('uptime_ms')} -> {st_b.get('uptime_ms')}")
+    sim.set_rf(60, 80, -12); settle(300)
+    st2 = pico.json("app get status")
+    r.check("RF stats update live",
+            st2.get("rf_uplink_rssi_dbm") == -60 and st2.get("rf_lq_pct") == 80
+            and st2.get("rf_uplink_snr_db") == -12 and st2.get("rf_stats_valid") is True,
+            f"lq={st2.get('rf_lq_pct')} rssi={st2.get('rf_uplink_rssi_dbm')} snr={st2.get('rf_uplink_snr_db')}")
+    sim.set_rf(None); settle(2300)
+    st3 = pico.json("app get status")
+    r.check("stale RF stats invalid after 2 s: age 0, last values kept, rate-based LQ fallback",
+            st3.get("rf_stats_valid") is False and st3.get("rf_stats_age_ms") == 0
+            and st3.get("rf_lq_pct") == 80 and 45 <= st3.get("link_quality_pct", -1) <= 60,
+            f"valid={st3.get('rf_stats_valid')} age={st3.get('rf_stats_age_ms')} "
+            f"lq={st3.get('link_quality_pct')} rf_lq={st3.get('rf_lq_pct')}")
+    sim.set_rf(72, 90, -6); settle(300)
+
+    # Raw streaming helpers (must not reset the input buffer while subscribed).
+    def raw_send(cmd):
+        pico.ser.write((cmd + "\n").encode())
+
+    def read_raw_lines(max_lines, timeout=2.0, stop_pred=None):
+        lines, times = [], []
+        buf = b""
+        end = time.monotonic() + timeout
+        while len(lines) < max_lines and time.monotonic() < end:
+            chunk = pico.ser.read(512)
+            if not chunk:
+                time.sleep(0.002)
+                continue
+            buf += chunk
+            while b"\n" in buf and len(lines) < max_lines:
+                raw, buf = buf.split(b"\n", 1)
+                txt = raw.decode("utf-8", "replace").strip()
+                if not txt:
+                    continue
+                try:
+                    obj = json.loads(txt)
+                except json.JSONDecodeError:
+                    obj = {"_raw": txt}
+                lines.append(obj)
+                times.append(time.monotonic())
+                if stop_pred is not None and stop_pred(obj):
+                    return lines, times
+        return lines, times
+
+    pico.ser.reset_input_buffer()
+    raw_send("app sub telemetry 100")
+    lines, ts = read_raw_lines(6, timeout=2.0)
+    ack = lines[0] if lines else {}
+    statuses = [o for o in lines if o.get("type") == "status"]
+    status_ts = [t for o, t in zip(lines, ts) if o.get("type") == "status"]
+    r.check("app sub telemetry 100 -> ack telemetry interval 100",
+            ack.get("type") == "ack" and ack.get("stream") == "telemetry"
+            and ack.get("interval_ms") == 100, str(ack))
+    r.check("telemetry pushes status JSON with 16 raw channels",
+            len(statuses) >= 4 and all(o.get("channels") == pat2 for o in statuses[:4]),
+            f"n={len(statuses)} channels0={statuses[0].get('channels') if statuses else None}")
+    if len(status_ts) >= 3:
+        avg_ms = (status_ts[-1] - status_ts[0]) * 1000.0 / (len(status_ts) - 1)
+    else:
+        avg_ms = -1.0
+    r.check("telemetry cadence ~100 ms (first push immediate)",
+            60.0 <= avg_ms <= 150.0, f"avg={avg_ms:.1f} ms over {len(status_ts)} pushes")
+    raw_send("app unsub")
+    lines2, _ = read_raw_lines(80, timeout=2.0,
+                               stop_pred=lambda o: o.get("type") == "ack" and o.get("stream") == "off")
+    off = lines2[-1] if lines2 else {}
+    r.check("app unsub -> ack stream off (pending pushes drained first)",
+            off.get("type") == "ack" and off.get("stream") == "off", str(off))
+    pico.ser.reset_input_buffer()
+    time.sleep(0.35)
+    extra = pico.ser.read(4096)
+    r.check("no telemetry pushes after app unsub", extra == b"", f"{len(extra)} bytes: {extra[:80]!r}")
+
+    def sub_interval(cmd):
+        raw_send(cmd)
+        ls, _ = read_raw_lines(20, timeout=1.0, stop_pred=lambda o: o.get("type") == "ack")
+        a = next((o for o in ls if o.get("type") == "ack"), {})
+        raw_send("app unsub")
+        read_raw_lines(80, timeout=2.0,
+                       stop_pred=lambda o: o.get("type") == "ack" and o.get("stream") == "off")
+        pico.ser.reset_input_buffer()
+        time.sleep(0.1)
+        return a
+
+    a_low = sub_interval("app sub telemetry 10")
+    r.check("app sub telemetry clamps low to 50 ms", a_low.get("interval_ms") == 50, str(a_low))
+    a_high = sub_interval("app sub telemetry 5000")
+    r.check("app sub telemetry clamps high to 2000 ms", a_high.get("interval_ms") == 2000, str(a_high))
+    st = pico.json("app get status")
+    r.check("CLI responds normally after unsub", st.get("type") == "status", str(st.get("type")))
+
+    # ---------------------------------------------------------------- 15
+    print("\n== 15. upstream CLI compat: get, axis/button syntax, bulk map, defaults, auto-save ==")
+    neutral(); sim.set_mode("good"); settle(150)
+    rep = pico.cmd("get serialrx_provider")
+    r.check("get serialrx_provider -> CRSF", rep == "serialrx_provider = CRSF", repr(rep))
+    rep = pico.cmd("get something_else")
+    r.check("other get -> OK", rep == "OK", repr(rep))
+    rep = pico.cmd("get serialrx_provider extra")
+    r.check("get line containing serialrx_provider -> CRSF", rep == "serialrx_provider = CRSF", repr(rep))
+
+    cfg0 = pico.json("app get config")
+    seq0 = cfg0.get("seq")
+    rep = pico.json("app set axis 0 3")
+    r.check("upstream 'app set axis 0 3' -> ack axis", rep == {"type": "ack", "set": "axis"}, str(rep))
+    m = pico.json("app get map")
+    cfg = pico.json("app get config")
+    r.check("upstream axis updates channel only, leaves calibration untouched",
+            m["axes"][0] == {"ch": 3, "min": CRSF_MIN, "max": CRSF_MAX, "invert": False}, str(m["axes"][0]))
+    r.check("upstream axis auto-saves (seq +1)", cfg.get("seq") == seq0 + 1, f"{seq0} -> {cfg.get('seq')}")
+    seq1 = cfg.get("seq")
+
+    rep = pico.json("app set axis 1 ch 2")
+    r.check("fork-native 'app set axis 1 ch 2' still replies ok",
+            rep == {"type": "ok"}, str(rep))
+    m = pico.json("app get map")
+    cfg = pico.json("app get config")
+    r.check("native setter updates RAM but does not auto-save",
+            m["axes"][1]["ch"] == 2 and cfg.get("seq") == seq1,
+            f"ch={m['axes'][1]['ch']} seq={cfg.get('seq')} vs {seq1}")
+
+    rep = pico.json("app set button 0 4 1600")
+    r.check("upstream 'app set button 0 4 1600' -> ack button",
+            rep == {"type": "ack", "set": "button"}, str(rep))
+    m = pico.json("app get map")
+    r.check("upstream button updates channel and threshold",
+            m["buttons"][0]["ch"] == 4 and m["buttons"][0]["th"] == 1600, str(m["buttons"][0]))
+
+    bad = pico.json("app set axis 6 0")
+    r.check("upstream axis idx out of range -> invalid_axis_or_channel",
+            bad.get("msg") == "invalid_axis_or_channel", str(bad))
+    bad = pico.json("app set axis 0 16")
+    r.check("upstream axis ch out of range -> invalid_axis_or_channel",
+            bad.get("msg") == "invalid_axis_or_channel", str(bad))
+    bad = pico.json("app set axis 0")
+    r.check("upstream axis missing channel -> bad_format", bad.get("msg") == "bad_format", str(bad))
+    bad = pico.json("app set button 0 16 1500")
+    r.check("upstream button ch out of range -> invalid_button_mapping",
+            bad.get("msg") == "invalid_button_mapping", str(bad))
+    bad = pico.json("app set button 0 4 899")
+    r.check("upstream button threshold 899 rejected", bad.get("msg") == "invalid_button_mapping", str(bad))
+    bad = pico.json("app set button 0 4 1901")
+    r.check("upstream button threshold 1901 rejected", bad.get("msg") == "invalid_button_mapping", str(bad))
+    bad = pico.json("app set button 0 4")
+    r.check("upstream button missing threshold -> bad_format", bad.get("msg") == "bad_format", str(bad))
+
+    def map_cmd(axis_ch=None, btn_ch=None, th=None, mins=None, maxs=None, invs=None, extra=None):
+        axis_ch = axis_ch if axis_ch is not None else list(range(6))
+        btn_ch = btn_ch if btn_ch is not None else list(BUTTON_CH)
+        th = th if th is not None else [BUTTON_TH] * 16
+        mins = mins if mins is not None else [CRSF_MIN] * 6
+        maxs = maxs if maxs is not None else [CRSF_MAX] * 6
+        invs = invs if invs is not None else [0] * 6
+        parts = []
+        for i in range(6):
+            parts.append(f'"a{i}":{axis_ch[i]}')
+        for i in range(6):
+            parts.append(f'"min{i}":{mins[i]}')
+        for i in range(6):
+            parts.append(f'"max{i}":{maxs[i]}')
+        for i in range(6):
+            parts.append(f'"inv{i}":{invs[i]}')
+        for i in range(16):
+            parts.append(f'"b{i}":{btn_ch[i]}')
+        for i in range(16):
+            parts.append(f'"t{i}":{th[i]}')
+        if extra:
+            parts.extend(extra)
+        return "app set map {" + ",".join(parts) + "}"
+
+    def map_matches(mapj, axis_ch, btn_ch, th, mins, maxs, invs):
+        ax = mapj.get("axes", [])
+        bt = mapj.get("buttons", [])
+        return (len(ax) == 6 and len(bt) == 16
+                and [a.get("ch") for a in ax] == list(axis_ch)
+                and [a.get("min") for a in ax] == list(mins)
+                and [a.get("max") for a in ax] == list(maxs)
+                and [bool(a.get("invert")) for a in ax] == [bool(v) for v in invs]
+                and [b.get("ch") for b in bt] == list(btn_ch)
+                and [b.get("th") for b in bt] == list(th))
+
+    custom_axes = [2, 3, 4, 5, 6, 7]
+    custom_mins = [200, 210, 220, 230, 240, 250]
+    custom_maxs = [1700, 1710, 1720, 1730, 1740, 1750]
+    custom_invs = [1, 0, 1, 0, 1, 0]
+    custom_btn = list(range(16))
+    custom_th = [1000 + i * 10 for i in range(16)]
+    seq_before_map = pico.json("app get config").get("seq")
+    c14 = map_cmd(custom_axes, custom_btn, custom_th, custom_mins, custom_maxs, custom_invs,
+                  extra=['"unknown":7'])
+    rep = pico.json(c14)
+    r.check("app set map compact companion payload (>256 chars) -> ack map",
+            rep == {"type": "ack", "set": "map"} and len(c14) > 256, f"len={len(c14)} reply={rep}")
+    m = pico.json("app get map")
+    r.check("app set map applies axes calibration buttons thresholds",
+            map_matches(m, custom_axes, custom_btn, custom_th, custom_mins, custom_maxs, custom_invs),
+            str(m))
+    cfg = pico.json("app get config")
+    r.check("app set map auto-saves (seq +1), keeps deadband/smoothing",
+            cfg.get("seq") == seq_before_map + 1 and cfg.get("deadband") == 4
+            and cfg.get("smoothing") is False,
+            f"seq {seq_before_map}->{cfg.get('seq')} db={cfg.get('deadband')} s={cfg.get('smoothing')}")
+    seq_after_map = cfg.get("seq")
+
+    neutral(); sim.set_channel(0, 1200); sim.set_channel(2, 1700); settle(200)
+    axes, btn = hid.decode()
+    r.check("map applied live: axis0 inverted/calibrated, buttons 0 and 2",
+            axes[0] == -32767 and btn == 0x5, f"axes={axes} btn={btn:#x}")
+    neutral(); settle(150)
+
+    bad = pico.json(map_cmd(mins=[1811] + [CRSF_MIN] * 5))
+    r.check("app set map rejects min >= max (fork constraint)",
+            bad.get("msg") == "bad_map_json", str(bad))
+    bad = pico.json(map_cmd(maxs=[2048] + [CRSF_MAX] * 5))
+    r.check("app set map rejects calibration > 2047 (fork flash codec)",
+            bad.get("msg") == "bad_map_json", str(bad))
+    bad = pico.json(map_cmd(th=[800] + [1500] * 15))
+    r.check("app set map rejects threshold outside 900..1900",
+            bad.get("msg") == "bad_map_json", str(bad))
+    bad = pico.json("app set map not-json")
+    r.check("app set map malformed JSON -> bad_map_json", bad.get("msg") == "bad_map_json", str(bad))
+    r.check("rejected maps leave saved config unchanged",
+            pico.json("app get config").get("seq") == seq_after_map, "")
+
+    seq_before_def = pico.json("app get config").get("seq")
+    rep = pico.json("app set defaults")
+    r.check("app set defaults -> ack defaults", rep == {"type": "ack", "set": "defaults"}, str(rep))
+    m = pico.json("app get map")
+    cfg = pico.json("app get config")
+    r.check("defaults restore mapping/buttons/thresholds, keep calibration & settings",
+            map_matches(m, [0, 1, 2, 3, 4, 5], BUTTON_CH, [BUTTON_TH] * 16,
+                        custom_mins, custom_maxs, custom_invs)
+            and cfg.get("deadband") == 4 and cfg.get("smoothing") is False
+            and abs(cfg.get("cutoff_hz", 0) - 50.0) < 0.01, str(m))
+    r.check("app set defaults auto-saves (seq +1)", cfg.get("seq") == seq_before_def + 1,
+            f"{seq_before_def} -> {cfg.get('seq')}")
+
+    # ---------------------------------------------------------------- 16
+    print("\n== 16. exit -> upstream 'Rebooting...' + reboot; auto-saved state persists ==")
+    neutral(); settle(150)
+    reply = pico.cmd("exit", 1.0)
+    r.check("exit prints upstream 'Rebooting...'", reply == "Rebooting...", repr(reply))
+    pico.close(); hid.close()
+    time.sleep(0.6)
+    pico = wait_pico_ready()
+    hid = wait_hid()
+    sim.set_mode("good"); neutral(); settle(500)
+    cfg = pico.json("app get config")
+    m = pico.json("app get map")
+    r.check("auto-saved mapping/calibration/defaults persisted across exit reboot",
+            cfg.get("seq") == seq_before_def + 1
+            and map_matches(m, [0, 1, 2, 3, 4, 5], BUTTON_CH, [BUTTON_TH] * 16,
+                            custom_mins, custom_maxs, custom_invs),
+            f"seq={cfg.get('seq')} axis0={m.get('axes', [{}])[0]}")
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("after exit reboot: CLI + CRSF link + HID restored with saved calibration",
+            st.get("link_active") is True and st.get("mode") == "gamepad"
+            and axes[0] == expected_axis(CRSF_CENTER, 200, 1700, True) and btn == 0,
+            f"link={st.get('link_active')} axes0={axes[0]} btn={btn:#x}")
+
+    # Leave the device with saved factory defaults for the next run.
+    rst = pico.json("app reset")
+    saved = pico.json("app save")
+    cfg = pico.json("app get config")
+    m = pico.json("app get map")
+    r.check("cleanup: app reset + app save restores saved factory defaults",
+            rst.get("type") == "ok" and saved.get("type") == "ok"
+            and saved.get("seq") == cfg.get("seq") and cfg.get("deadband") == 4
+            and cfg.get("smoothing") is False and abs(cfg.get("cutoff_hz", 0) - 50.0) < 0.01
+            and map_matches(m, [0, 1, 2, 3, 4, 5], BUTTON_CH, [BUTTON_TH] * 16,
+                            [CRSF_MIN] * 6, [CRSF_MAX] * 6, [0] * 6),
+            f"seq={cfg.get('seq')} db={cfg.get('deadband')} s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
+    neutral(); settle(150)
+
+    sim.set_rf(None); sim.set_mode("good"); neutral()
     sim.close(); hid.close(); pico.close()
     return r.summary()
 
