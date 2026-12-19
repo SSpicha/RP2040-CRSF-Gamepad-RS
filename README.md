@@ -95,20 +95,24 @@ reboots into the bootloader without BOOTSEL.
 
 ## Wiring
 
-![Wiring diagram: Raspberry Pi Pico with a CRSF receiver or USB-UART adapter on GP1/GP0, an optional WS2812 on GP16 and USB to a PC](docs/images/wiring.svg)
+![Device wiring diagram: Raspberry Pi Pico with a CRSF/ELRS receiver on GP1 (and optional passthrough RX on GP0), an optional WS2812 on GP16 and USB to a PC](docs/images/wiring.svg)
+
+The device is just the Pico plus a CRSF/ELRS receiver (and an optional WS2812
+status LED), powered and connected over USB:
 
 | Function | Pico pin | Notes |
 |---|---|---|
-| CRSF receiver / adapter TX | GP1 (physical pin 2) | UART0 RX, 420000 8N1 |
-| Adapter RX (passthrough, optional) | GP0 (physical pin 1) | UART0 TX |
+| CRSF receiver TX | GP1 (physical pin 2) | UART0 RX, 420000 8N1 |
+| Receiver GND / VCC | GND (physical pin 3 or any GND) / 5 V VBUS or VSYS (or 3V3) | common ground; power the receiver as its datasheet requires |
+| Receiver RX (optional, `serialpassthrough` only) | GP0 (physical pin 1) | UART0 TX; only if the receiver/device has an RX input |
 | WS2812 status LED data | GP16 (physical pin 21) | optional, GRB, 3.3 V logic, brightness 40 |
 | On-board LED | GP25 | on while the link is active |
-| GND | physical pin 3 (or any GND) | common ground for receiver, adapter and WS2812 |
 
-All devices share GND. Do not drive GP1 from the adapter and a receiver at the
-same time. Receiver: `TX → GP1`; USB-UART adapter: `TX → GP1`, `RX ← GP0`.
-The receiver's VCC goes to a Pico power pin (5 V VBUS/VSYS or 3V3 as the
-receiver requires); GP1 expects 3.3 V logic.
+All devices share GND. GP1 expects 3.3 V logic and must be driven by the
+receiver TX only. A USB-UART adapter is **not** part of the device: it is only
+a bench tool for the simulator harness and passthrough tests
+([docs/testing.md](docs/testing.md)); do not connect it to GP1 while a
+receiver is attached.
 
 ## Web companion
 
