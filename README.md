@@ -26,6 +26,7 @@ app / Betaflight-style workflows.
 | Config persistence in flash | ✅ | last two 4 KiB sectors, CRC32 record v2 (99 B), alternating slots, verify-after-write; v1 records migrate with smoothing defaults |
 | CLI: `app get status/channels/map/config`, `app set ...`, `app save/reset/reboot` | ✅ | fork-native JSON setters return `{"type":"ok"}` and need `app save`; see protocol below |
 | `dfu` / `bootloader` | ✅ | ROM `reset_to_usb_boot` → `RPI-RP2` |
+| Web companion app (`companion-web/`) | ✅ | React + Vite single-file static app: Web Serial connect, live telemetry (all 28 status keys), gamepad preview, channels, smoothing/cutoff/deadband, mapping editor with validation + `app set map`, save/factory reset/reboot/DFU, raw CLI console, demo mode (`?demo=1`); 17 Node tests; prebuilt `companion-web/companion-app.html` |
 | CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 182 checks |
 | `serialpassthrough` raw CDC↔UART bridge | ✅ | text reply + raw bytes, custom baud, 5 s idle watchdog + DTR-drop exit, HID stays at 1 kHz failsafe |
 | Comparison against upstream C++ on the same Pico + CH340 | ✅ | [docs/upstream-comparison.md](docs/upstream-comparison.md), `tools/compare_upstream.py` (mapping/buttons/PT1 parity; failsafe, CLI, config and HID cadence differences) |
@@ -68,7 +69,16 @@ popped 64 bytes from the ring buffer per packet instead of `2 + len_byte`, so
 when an RC frame and a `LinkStatistics` frame arrived in the same UART read the
 stats frame was silently swallowed (and RC frames were dropped). The previous
 firmware build was also confirmed working with a real CRSF receiver attached;
-the cyan LED with smoothing on was visually confirmed by the user.
+the cyan LED with smoothing on was visually confirmed by the user. A live ELRS
+receiver was also verified on another Pico with this build: ~327 frames/s,
+`LinkStatistics` valid (LQ ~97–98%, RSSI −53…−48 dBm, SNR 9–10 dB),
+`link_quality_pct` ~96–97, HID `1000 Hz`, jitter ~1.2 ms, 0 missed ticks.
+
+The web companion (`companion-web/`) is covered by 17 Node tests
+(`npm test`: protocol validation/formatting + Web Serial line parsing, prompt
+stripping, `sendAndWait`, disconnect and watchdog paths); the built
+single-file page was checked in Chromium (demo mode, all panels, no console
+errors, `npm audit` clean).
 
 ## Layout
 
@@ -81,6 +91,7 @@ firmware/    # embassy-rp firmware (binary crsf-gamepad-rs)
   CDC CLI (native + upstream-compatible commands, telemetry stream), flash slots
 tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker; flash.py: UF2 flashing;
              # compare_upstream.py: side-by-side run/report against upstream C++
+companion-web/  # React + Vite Web Serial companion (single-file build, Node tests, README)
 docs/        # upstream-comparison.md: hardware comparison report (same Pico + CH340)
 ```
 
@@ -103,6 +114,46 @@ elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 Flash: hold BOOTSEL, plug Pico, copy `firmware.uf2` to `RPI-RP2`. Once the
 fork is running, `dfu`/`bootloader` over the CDC port reboots straight into
 the bootloader (no BOOTSEL needed).
+
+## Companion web app (`companion-web/`)
+
+Static single-page Web Serial configurator (React 18 + Vite 8 + TypeScript,
+one self-contained HTML file, no backend). It works with fork firmware
+`0.2.0-fork` and adapts to upstream `1.0` where the protocol allows.
+
+- Connect → sends `app get proto`, `app get map`, `app sub telemetry <ms>`
+  (50–1000 ms selectable); disconnect sends `app unsub`.
+- Telemetry cards for all 24 upstream status fields + fork extras
+  (`packets`, `hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`), live
+  gamepad preview and 16 channel bars.
+- Filters & device: PT1 smoothing toggle, cutoff 0.1–1000 Hz, deadband
+  0–1000, `Apply settings` (fork: native JSON setters + `app save`; upstream:
+  legacy `set smoothing`/`set cutoff`), `Save to flash`, `Factory reset`,
+  `Reboot device`, `Bootloader (DFU)`.
+- Mapping editor: 6 axes (X/Roll, Y/Pitch, Z/Throttle, RX/Yaw, RY/AUX1,
+  RZ/AUX2) with CH/min/max/capture/invert and 16 buttons (CH/threshold);
+  client-side validation with firmware rules; `Apply mapping` sends one
+  compact `app set map <json>` and awaits `ack map` / device `error`
+  (`bad_map_json` etc.); `Reload from device`; `Reset axes/buttons to
+  defaults` (`app set defaults`).
+- Logs & console: timestamped replies/acks/errors/text lines, raw CLI input.
+- Demo mode (`?demo=1` or Start demo): simulated `0.2.0-fork-demo` telemetry,
+  works without hardware and on any browser.
+
+```powershell
+cd companion-web
+npm ci                # Node 20.19+ (tested on Node 24)
+npm run dev           # dev server: http://127.0.0.1:5173
+npm test              # 17 Node tests (protocol + serial service)
+npm run build         # tsc + vite build -> dist/index.html (single file)
+```
+
+A prebuilt copy is committed as `companion-web/companion-app.html`. Web
+Serial requires Chrome or Edge (desktop) and a secure context: `https://…` or
+`localhost`/`127.0.0.1`. Any static host works for hosting (GitHub Pages,
+Cloudflare Pages, Netlify, a plain web server) — upload the one HTML file or
+publish `dist/`; serial traffic stays in the browser. See
+[companion-web/README.md](companion-web/README.md) for details.
 
 ## Wiring
 
@@ -290,6 +341,9 @@ Scenarios (182 checks):
 
 ## Next steps
 
+- Verify the companion app against the device in Chrome/Edge over Web Serial
+  (apply mapping, filters, save/reboot) and optionally host the single-file
+  build (e.g. GitHub Pages / Cloudflare Pages).
 - Verify `serialpassthrough` against the real ELRS Configurator and a receiver.
 - More config fields: expo/rates, profiles, button modes.
 - Board profiles / pin config, configurable LED pin/brightness.

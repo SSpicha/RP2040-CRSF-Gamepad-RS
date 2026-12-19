@@ -2,3 +2,6 @@ target/
 *.uf2
 __pycache__/
 *.pyc
+companion-web/node_modules/
+companion-web/dist/
+*.tsbuildinfo

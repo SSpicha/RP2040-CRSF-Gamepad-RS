@@ -47,3 +47,9 @@ CRSF framer in `crsf-core` (sync/length/CRC8 DVB-S2, `RcChannelsPacked` and
 `LinkStatistics`; replaces the `crsf` 2.0.1 crate, whose parser discarded
 bytes after the first frame in a read), a CRC32-protected flash config record
 and a host-side test harness.
+
+`companion-web/` is based on the `companion-web` app from the same upstream
+project (Web Serial CLI client for the RP2040 CRSF gamepad) and was updated
+for this fork: extended/fork status fields, smoothing/cutoff/deadband
+controls, device actions, mapping validation, ack/error handling, corrected
+axis order, demo mode via `?demo=1`, tests and a Vite 8 single-file build.

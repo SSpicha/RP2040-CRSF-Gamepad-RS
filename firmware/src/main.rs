@@ -1,4 +1,4 @@
-//! CRSF -> USB HID gamepad вЂ” independent Rust fork (embassy / RP2040).
+//! CRSF -> USB HID gamepad — independent Rust fork (embassy / RP2040).
 //!
 //! This is a separate fork, not a new upstream version:
 //!   * composite USB: CDC-ACM CLI + HID gamepad (6x16-bit axes, 32 buttons)
