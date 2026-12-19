@@ -276,3 +276,14 @@ Pages on pushes touching `companion-web/`. `.github/workflows/release.yml`
 runs on `v*` tags: it builds `firmware.uf2`, the single-file
 `companion-app.html`, writes `SHA256SUMS.txt` and publishes them as a GitHub
 Release (or uploads/replaces the assets if the release already exists).
+
+Release `v0.2.1` (tag `7c35fb9`, same firmware/companion sources as `403ad70`)
+ran the release workflow end to end: the `firmware` job installs
+`libudev-dev`/`pkg-config` before `cargo install elf2uf2-rs --locked` (needed
+by `libudev-sys` on the Linux runner), and the published assets are
+`firmware.uf2` 215,040 B (SHA256 `6DF9A73F…`, CI Linux build of the same
+sources as the local 215,040 B `079D434E…` build), `companion-app.html`
+(SHA256 `6C382F62…`, identical to the committed build) and `SHA256SUMS.txt`.
+An earlier `v0.2.1` tag run failed at `Install elf2uf2-rs` before publishing
+anything; the tag was moved to the workflow fix commit and re-run
+successfully.
