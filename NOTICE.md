@@ -14,13 +14,19 @@ that no separate license is required for this repository. No `LICENSE` file is
 added. The fork is an independent Rust implementation and does not vendor
 upstream C++ source code; the upstream checkout was only used locally in a
 temporary directory for behavioural comparison (`docs/upstream-comparison.md`).
-Third-party Rust crates (embassy, `crsf`, etc.) remain under their own licenses
+Third-party Rust crates (embassy, etc.) remain under their own licenses
 as declared in `Cargo.lock` and their crate metadata.
 
 ## Upstream behaviour kept for compatibility
 
 - CLI text/JSON protocol used by the companion web app (`app ping`,
-  `app get status/channels/map/config`, `app set ...`, `app save`).
+  `app get status/channels/map/config`, `app set ...`, `app save`), plus the
+  upstream-compatible commands: `app sub telemetry <ms>` / `app unsub`,
+  extended `status` (24 upstream keys + fork metrics), `app set map <json>`,
+  two/three-argument `app set axis` / `app set button`, `app set defaults`,
+  `exit` and Betaflight-style `get ...`. Upstream-format mutations ack and
+  auto-save immediately, as upstream does; the fork-native JSON setters keep
+  their explicit `app save` semantics.
 - `serialpassthrough` command shape and text reply (`Entering Passthrough
   mode...`), its 420000 default baud, and its 5 s idle auto-reboot watchdog,
   for ELRS/Betaflight configurator workflows.
@@ -36,5 +42,8 @@ as declared in `Cargo.lock` and their crate metadata.
   in passthrough, red 500 ms blink in failsafe, cyan/green for active link
   with/without smoothing.
 
-The Rust implementation itself is new code: embassy async tasks, `crsf` crate
-parsing, a CRC32-protected flash config record and a host-side test harness.
+The Rust implementation itself is new code: embassy async tasks, an in-fork
+CRSF framer in `crsf-core` (sync/length/CRC8 DVB-S2, `RcChannelsPacked` and
+`LinkStatistics`; replaces the `crsf` 2.0.1 crate, whose parser discarded
+bytes after the first frame in a read), a CRC32-protected flash config record
+and a host-side test harness.

@@ -286,7 +286,9 @@ def run(target, sim_port, out_path):
     sim.set_mode("good")
     sim.set_rate(150.0)
     neutral()
-    sleep(1.0)
+    # Wait for two full 1 s metric windows: the first one still contains the
+    # blocking flash erase from the `app save` in normalize() (~20 ms HID stall).
+    sleep(2.2)
     st_rate = jcmd("app get status")
     with hid.lock:
         times = list(hid.times)
@@ -616,7 +618,7 @@ def report(fork, up, md_path=None):
       "(COM12, 420000 8N1) і перевірялись однаковим набором CRSF-кадрів, HID-репортів "
       "і CLI-команд (`tools/compare_upstream.py`).")
     a("")
-    a("- Rust-форк: коміт `6b489cc`, UF2 182 272 Б (SHA256 `F62753B3…`), "
+    a("- Rust-форк: коміт `66a91dd`, UF2 203 264 Б (SHA256 `5F9BB953…`), "
       "`1209:0001`, протокол `0.2.0-fork`.")
     a("- Upstream C++: `SSpicha/RP2040-CRSF-to-USB-Gamepad` `9a772de` "
       "(`git describe`: `v4.1.0-beta-9-g9a772de`; команда `version` відповідає "
@@ -626,6 +628,10 @@ def report(fork, up, md_path=None):
       "UF2 279 552 Б, SHA256 `9F5D5B39…`), дає ті самі USB VID/PID: заявлений у "
       "`platformio.ini` спуфінг `045E:028E` не застосувався (обидва артефакти "
       "енумеруються як `239a:cafe`).")
+    a("")
+    a("Дані форку оновлено на коміті `66a91dd` (поточний білд, UF2 нижче); "
+      "upstream-вимірювання без змін — прошивка й артефакт ті самі, що й у "
+      "попередньому прогоні.")
     a("")
 
     a("## 1. Ідентичність USB / CLI")
@@ -683,14 +689,20 @@ def report(fork, up, md_path=None):
       "команди (`app set smoothing 0`, `app set cutoff 0`, `app set deadband 7`, "
       "`app get config`) просто ігнорує — порожня відповідь. `app set defaults` існує "
       "і одразу зберігає мапу в EEPROM.")
-    a("- **Форк**: `app set smoothing|cutoff|deadband ...` — JSON API з валідацією "
-      "(`cutoff` лише 0.1..=1000, інакше `{\"type\":\"error\",\"msg\":\"bad cutoff\"}`); "
-      "`app set defaults` немає (є `app reset` + `app save`); `app get config` повертає "
-      "повний конфіг v2. `set cutoff 2000` відхиляється, `set cutoff 0` — JSON-помилка.")
-    a("- **Форматування CLI**: upstream друкує `# ` після кожної обробленої команди та "
-      "закінчує рядки LF; форк — без промпту, CRLF. У таблицях вище промпт і переклади "
-      "рядків нормалізовані. Legacy-команда `status` у форку повертає JSON, в upstream — "
-      "короткий текст.")
+    a("- **Форк**: `app set smoothing|cutoff|deadband ...` — власний JSON API з валідацією "
+      "(`cutoff` лише 0.1..=1000, інакше `{\"type\":\"error\",\"msg\":\"bad cutoff\"}`), "
+      "відповідає `{\"type\":\"ok\"}` і зберігається лише командою `app save`. "
+      "`app set defaults` тепер підтримується в upstream-форматі: скидає мапу/кнопки/пороги "
+      "(калібрування, deadband і smoothing не чіпає), одразу пише флеш і відповідає "
+      "`{\"type\":\"ack\",\"set\":\"defaults\"}`. `app get config` повертає повний конфіг v2 "
+      "(`app reset` + `app save` — як і раніше, скидання всього конфігу). `set cutoff 0` і "
+      "`set cutoff 2000` відхиляються JSON-помилкою.")
+    a("- **Форматування CLI**: upstream друкує `# ` після кожної обробленої команди; "
+      "форк промпту не друкує. JSON-відповіді в обох завершуються LF (у форку — зокрема "
+      "відповіді на `app get ...`, `app sub`/`app unsub` і upstream-сумісні `app set ...`); "
+      "legacy-текстові відповіді форку (`Smoothing:`, `Cutoff:`, `version`, `get ...`, "
+      "`exit`) — CRLF. У таблицях вище промпт і переклади рядків нормалізовані. "
+      "Legacy-команда `status` у форку повертає JSON, в upstream — короткий текст.")
     a("")
 
     rf, ru = fork["rates"], up["rates"]
@@ -708,10 +720,15 @@ def report(fork, up, md_path=None):
     a("Примітка: Windows доставляє HID-репорти обом прошивкам пачками (у Python-читачі "
       "`ReadFile` p50 = 0 мс, p95 = 15 мс, ~96 інтервалів > 2 мс за 1.5 с — і для форку, "
       "і для upstream), тому host-замір не показує різниці в каденції. На пристрої форк "
-      "тримає рівно `hid_hz=1000`, `hid_jitter_max_us≈1.0–1.3 мс`, `hid_missed_ticks=0` "
-      "(у знімку одразу після `app save` був один сплеск ~20 мс на стирання флеш-сектора — "
-      "у сталому режимі його немає). Upstream не має фіксованого HID-тіку: шле репорти з "
-      "циклу (`loop0_hz≈2400–2600`, `loop1_hz≈1550–1600`) і лише поки лінк активний.")
+      "у сталому режимі тримає рівно `hid_hz=1000`, `hid_jitter_max_us≈1.0–1.3 мс`, "
+      "`hid_missed_ticks=0`. У таблиці вище вікно метрик узяте після двох повних секунд "
+      "після `app save`: одразу після стирання флеш-сектора трапляється один сплеск "
+      "~20 мс і `hid_missed_ticks=2`, бо блокувальне стирання зупиняє ядро (це стосується "
+      "і кожного автозбереження upstream-сумісними командами форку). `loop0_hz` форку "
+      "≈1000 (тік HID-задачі), `loop1_hz` — ітерації читання UART із даними, "
+      "`process_*_us` — час snapshot + PT1 + побудова репорту. Upstream не має "
+      "фіксованого HID-тіку: шле репорти з циклу (`loop0_hz≈2400–2600`, "
+      "`loop1_hz≈1550–1600`) і лише поки лінк активний.")
     a("")
 
     mf, mu = fork["mapping"], up["mapping"]
@@ -869,9 +886,9 @@ def report(fork, up, md_path=None):
       "із passthrough за DTR-drop/закриттям CDC; в upstream такого виходу немає.")
     a("")
 
-    a("## 7. Головні відмінності та прогалини сумісності")
+    a("## 7. Реалізована CLI-сумісність та залишкові відмінності")
     a("")
-    a("**Свідомі/виміряні відмінності:**")
+    a("**Свідомі/виміряні відмінності, що залишились:**")
     a("")
     a("- **USB**: форк — `1209:0001`, HID Report ID 0; upstream — `239a:cafe`, Report ID 1. "
       "Сирі HID-репорти обох — 17 байт (байт ID + 6×i16 осей + 32 біти кнопок), тобто "
@@ -885,38 +902,78 @@ def report(fork, up, md_path=None):
     a("- **HID-каденція**: форк — фіксований тік 1 кГц (`hid_hz=1000`, `hid_jitter_max_us≈1.3`, "
       "`hid_missed_ticks=0`); upstream — вільний цикл `loop0_hz≈2400–2600` і репорти лише "
       "при активному лінку (без метрик HID-тіку).")
-    a("- **Конфіг**: форк має `app get config` (v2, magic+CRC32, 2 слоти по 4 КіБ, ручний "
-      "`app save`, `app reset`); upstream зберігає EEPROM (512 Б) автоматично після кожної "
-      "зміни, `app get config`/`app save`/`app reset` немає, при невалідному EEPROM одразу "
-      "пише factory defaults. Форк валідує `cutoff` 0.1..=1000 Гц і `deadband` 0..=1000; "
-      "upstream приймає `set cutoff 2000` і мовчки ігнорує невідомі команди.")
-    a("- **CLI-форматування**: upstream — промпт `# `, LF; fork — без промпту, CRLF, "
-      "JSON-помилки на невідомі команди. Legacy `status` у форку — JSON.")
+    a("- **Конфіг**: форк має `app get config` (v2, magic+CRC32, 2 слоти по 4 КіБ), власні "
+      "JSON-сетери з ручним `app save` і `app reset` (повне скидання в RAM без "
+      "автозбереження); upstream зберігає EEPROM (512 Б) автоматично після кожної зміни, "
+      "`app get config`/`app save`/`app reset` немає, при невалідному EEPROM одразу пише "
+      "factory defaults. Upstream-сумісні команди форку (`app set map`, `app set axis/button` "
+      "у upstream-синтаксисі, `app set defaults`) тепер теж одразу зберігаються у флеш. Форк "
+      "валідує `cutoff` 0.1..=1000 Гц і `deadband` 0..=1000; upstream приймає "
+      "`set cutoff 2000` і мовчки ігнорує невідомі команди.")
+    a("- **CLI-форматування**: upstream друкує промпт `# `; форк — ні. JSON-відповіді в обох "
+      "завершуються LF, legacy-текстові відповіді форку — CRLF; на невідому команду форк "
+      "відповідає JSON-помилкою. Legacy `status` у форку повертає JSON (в upstream — текст "
+      "`Link: ..., Rate: ..., Smoothing: ..., Cutoff: ...`).")
     a("- **LED**: обидва використовують GP16 WS2812, GRB, brightness 40, ті самі кольори "
       "(orange passthrough 150 мс, red failsafe 500 мс, green active, cyan active+smoothing); "
       "upstream оновлює LED кожен цикл, форк — на зміну стану. Візуальне порівняння LED "
       "у цьому прогоні не автоматизоване.")
     a("")
-    a("**Прогалини сумісності форку (ще не реалізовано; перевірено за кодом upstream, "
-      "не в цьому прогоні):**")
+    a("**Реалізовано в коміті `66a91dd` (перевірено на пристрої: `tools/crsf_debug.py` — "
+      "182/182 перевірок; порівняльний прогін форку — `tools/compare_upstream.py run "
+      "--target fork`):**")
     a("")
-    a("- `app sub telemetry <ms>` / `app unsub` — push-стрім JSON-статусу/телеметрії "
-      "періодично (50..2000 мс); у форку `app get telemetry` — лише аліас `app get status` "
-      "без підписки.")
-    a("- Розширений статус upstream: `mode`, `uptime_ms`, `packet_rate_hz`, `link_quality_pct`, "
-      "`rf_lq_pct`, `rf_uplink_rssi_dbm`, `rf_uplink_snr_db`, `rf_stats_age_ms`, "
-      "`rf_stats_valid`, `loop0_hz`, `loop1_hz`, `process_avg_us`, `process_max_us`, "
-      "`process_p95_us`, `transport_max_buffered`, `transport_overflow`, `mem_free`; "
-      "у форку натомість `packets`, `hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`.")
-    a("- `app set map <json>` — масове завантаження мапи; у форку лише покрокові "
-      "`app set axis <idx> ch|min|max|invert <v>` / `app set button <idx> ch|th <v>` "
-      "(синтаксис відрізняється від upstream `app set axis <idx> <ch>` / "
-      "`app set button <idx> <ch> <th>`).")
-    a("- `app set defaults` (у форку — `app reset` без автозбереження) та `exit` як синонім "
-      "`reboot` (у форку `exit` повертає `{\"type\":\"error\",\"msg\":\"not_in_fork\"}`).")
-    a("- Betaflight-сумісні `get ...` команди (upstream відповідає `OK` або "
-      "`serialrx_provider = CRSF`; форк повертає JSON `unknown`), а також профілі/expo/rates "
-      "і телеметрія з реального приймача.")
+    a("- `app sub telemetry <ms>` / `app unsub`: періодичний push `status` із 16 сирими "
+      "каналами (`channels`), інтервал обмежується 50..2000 мс, відповіді "
+      "`{\"type\":\"ack\",\"stream\":\"telemetry\",\"interval_ms\":N}` / "
+      "`{\"type\":\"ack\",\"stream\":\"off\"}`; після `app unsub` push припиняється. "
+      "`app get telemetry` залишається аліасом `app get status`.")
+    a("- Розширений `app get status`: 28 ключів — усі 24 ключі upstream companion-web "
+      "(`proto`, `uptime_ms`, `mode`, `packet_rate_hz`, `link_quality_pct`, `rf_stats_valid`, "
+      "`rf_lq_pct`, `rf_uplink_rssi_dbm`, `rf_uplink_snr_db`, `rf_stats_age_ms`, `loop0_hz`, "
+      "`loop1_hz`, `process_avg_us`, `process_p95_us`, `process_max_us`, `transport_overflow`, "
+      "`transport_max_buffered`, `mem_free` тощо) плюс форкові `packets`, `hid_hz`, "
+      "`hid_jitter_max_us`, `hid_missed_ticks`. Формули `link_quality_pct` (свіжі RF-статистики "
+      "<2 с: `LQ − age·0.02`, інакше `rate/2.5 − age·0.12`), `last_packet_age_ms = 501` при "
+      "неактивному лінку та `rf_uplink_rssi_dbm = -uplink_rssi_1` збігаються з upstream. "
+      "`mem_free` — вільна RAM до стека (у форку немає heap), `loop0_hz≈1000` (тік HID-задачі), "
+      "`loop1_hz` — ітерації читання UART із даними, `process_*_us` — snapshot + PT1 + "
+      "побудова HID-репорту; тому абсолютні значення цих метрик інші, ніж в upstream, але "
+      "схема та сенс ті самі.")
+    a("- Кадри CRSF LinkStatistics (0x14): RSSI/LQ/SNR тепер розбираються і потрапляють у "
+      "`rf_*` поля статусу (дійсні 2 с після останнього кадру). Парсер CRSF замінено на "
+      "власний у `crsf-core` (sync за адресами, довжина 2..62, CRC8 DVB-S2, "
+      "`RcChannelsPacked` + `LinkStatistics`): `crsf` 2.0.1 `next_raw_packet` витягував "
+      "64 байти на кожен пакет замість `2+len`, тому в одному UART-читанні всі кадри після "
+      "першого губились (LinkStatistics не розпарсились жодного разу, частина RC-кадрів "
+      "також губилась).")
+    a("- `app set map <json>`: плоский JSON (`a0..a5`, `b0..b15` обов'язкові; `t0..t15`=1500, "
+      "`min0..5`=172, `max0..5`=1811, `inv0..5`=0 — опційні, невідомі ключі ігноруються) → "
+      "`{\"type\":\"ack\",\"set\":\"map\"}` + автозбереження. Форк додатково застосовує "
+      "обмеження флеш-кодеку (`min < max`, `min/max` 0..=2047, пороги 900..=1900) і на "
+      "помилку повертає `{\"type\":\"error\",\"msg\":\"bad_map_json\"}`, не змінюючи конфіг. "
+      "Рядок CLI розширено до 1024 байт, щоб вмістити компактну мапу companion-web "
+      "(~540 байт; власний буфер upstream на 256 байт її обрізає).")
+    a("- `app set axis <idx> <ch>` (2 аргументи) і `app set button <idx> <ch> <th>` "
+      "(3 аргументи, поріг 900..=1900): відповіді `{\"type\":\"ack\",\"set\":\"axis\"}` / "
+      "`{\"type\":\"ack\",\"set\":\"button\"}`, помилки `invalid_axis_or_channel` / "
+      "`invalid_button_mapping` / `bad_format`; зміни одразу зберігаються. Власний синтаксис "
+      "форку `app set axis <idx> ch|min|max|invert <v>` / `app set button <idx> ch|th <v>` "
+      "також працює (розрізняється за ключовим словом поля): відповідь `{\"type\":\"ok\"}`, "
+      "збереження — вручну `app save`.")
+    a("- `app set defaults`: скидає мапу/кнопки/пороги (калібрування осей, deadband і "
+      "smoothing не змінюються) → `{\"type\":\"ack\",\"set\":\"defaults\"}` + автозбереження.")
+    a("- `exit`: друкує `Rebooting...` і перезавантажує пристрій (як upstream); `reboot` / "
+      "`app reboot` — JSON `{\"type\":\"ok\",\"rebooting\":true}`.")
+    a("- Betaflight-сумісні `get ...`: `serialrx_provider = CRSF`, якщо рядок містить "
+      "`serialrx_provider`, інакше `OK`.")
+    a("")
+    a("**Що лишається відмінним/нереалізованим:** профілі, expo/rates, режими кнопок і "
+      "телеметрія з реального приймача (ELRS Configurator end-to-end на живому приймачі ще "
+      "не перевірено); legacy `status` у форку — JSON; `version` форку — "
+      "`Betaflight / RP2040-CRSF-RS (fork) 0.2.0`; власні JSON-сетери "
+      "(`app set smoothing|cutoff|deadband`) зберігаються лише через `app save`, а `set "
+      "cutoff` обмежений 0.1..=1000 Гц; форк не друкує промпт `# `.")
     a("")
     a("**Умови тесту:** обидві прошивки по черзі на одній Pico; CRSF-симулятор через CH340 "
       "(COM12), реальний приймач під час порівняння не був під'єднаний (не можна одночасно "
