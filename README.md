@@ -27,6 +27,7 @@ that runs on the MCU.
 | `dfu` / `bootloader` | ✅ | ROM `reset_to_usb_boot` → `RPI-RP2` |
 | CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 131 checks |
 | `serialpassthrough` raw CDC↔UART bridge | ✅ | text reply + raw bytes, custom baud, 5 s idle watchdog + DTR-drop exit, HID stays at 1 kHz failsafe |
+| Comparison against upstream C++ on the same Pico + CH340 | ✅ | [docs/upstream-comparison.md](docs/upstream-comparison.md), `tools/compare_upstream.py` (mapping/buttons/PT1 parity; failsafe, CLI, config and HID cadence differences) |
 | ELRS Configurator end-to-end (real receiver) | ⏳ | protocol shape matches upstream; verify with receiver |
 | WS2812 status LED on GP16 (upstream colors) + plain LED on GP25 | ✅ | PIO+DMA 800 kHz GRB, brightness 40: orange 150 ms blink = passthrough, red 500 ms blink = failsafe, green = active link, cyan = active link with smoothing; GP25 on while active |
 | Profiles, Expo/rates | ⏳ | not ported yet |
@@ -56,7 +57,9 @@ crsf-core/   #![no_std] hardware-independent logic + tests (runs on host)
   axis mapping, HID report builder, failsafe, JSON replies, CLI parsing, config codec, LED patterns
 firmware/    # embassy-rp firmware (binary crsf-gamepad-rs)
   USB composite, UART task (CRSF / passthrough), 1 kHz HID task, WS2812 LED task, CDC CLI, flash slots
-tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker; flash.py: UF2 flashing
+tools/       # crsf_debug.py: CRSF simulator + HID reader + CLI checker; flash.py: UF2 flashing;
+             # compare_upstream.py: side-by-side run/report against upstream C++
+docs/        # upstream-comparison.md: hardware comparison report (same Pico + CH340)
 ```
 
 Architecture: single core, no dual-core sync, no async mutexes; shared state
