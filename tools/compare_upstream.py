@@ -555,12 +555,31 @@ def run(target, sim_port, out_path):
     sim.ser.write(live)
     pt["marker_reached"] = read_n(pico.ser, len(live)) == live
     t_marker = time.monotonic()
+    # The fork keeps streaming 1 kHz HID reports in passthrough, so its reboot
+    # is detected as the HID stream stopping: Windows COM-port enumeration can
+    # take longer than the short USB disconnect gap. Upstream stops HID during
+    # passthrough, so there only the COM port disappearing marks the reset.
+    hid_streaming = (t_marker - hid.report_time) < 0.25
     gone_at = None
+    last_rt = hid.report_time
+    last_change = t_marker
+    last_port_check = t_marker
     while time.monotonic() - t_marker < 10.0:
-        if find_port(vid, pid) is None:
-            gone_at = time.monotonic() - t_marker
-            break
-        sleep(0.03)
+        now = time.monotonic()
+        if hid_streaming:
+            cur = hid.report_time
+            if cur != last_rt:
+                last_rt = cur
+                last_change = now
+            elif now - last_change > 0.3:
+                gone_at = last_change - t_marker
+                break
+        elif now - last_port_check >= 0.03:
+            last_port_check = now
+            if find_port(vid, pid) is None:
+                gone_at = now - t_marker
+                break
+        sleep(0.02)
     pt["watchdog_port_gone_s"] = round(gone_at, 2) if gone_at is not None else None
 
     sim.set_mode("good")
@@ -618,7 +637,7 @@ def report(fork, up, md_path=None):
       "(COM12, 420000 8N1) і перевірялись однаковим набором CRSF-кадрів, HID-репортів "
       "і CLI-команд (`tools/compare_upstream.py`).")
     a("")
-    a("- Rust-форк: коміт `5391f9c`, UF2 203 264 Б (SHA256 `5F9BB953…`), "
+    a("- Rust-форк: коміт `34c55f6`, UF2 205 312 Б (SHA256 `A27494E7…`), "
       "`1209:0001`, протокол `0.2.0-fork`.")
     a("- Upstream C++: `SSpicha/RP2040-CRSF-to-USB-Gamepad` `9a772de` "
       "(`git describe`: `v4.1.0-beta-9-g9a772de`; команда `version` відповідає "
@@ -629,7 +648,7 @@ def report(fork, up, md_path=None):
       "`platformio.ini` спуфінг `045E:028E` не застосувався (обидва артефакти "
       "енумеруються як `239a:cafe`).")
     a("")
-    a("Дані форку оновлено на коміті `5391f9c` (поточний білд, UF2 нижче); "
+    a("Дані форку оновлено на коміті `34c55f6` (поточний білд, UF2 нижче); "
       "upstream-вимірювання без змін — прошивка й артефакт ті самі, що й у "
       "попередньому прогоні.")
     a("")
@@ -722,9 +741,10 @@ def report(fork, up, md_path=None):
       "і для upstream), тому host-замір не показує різниці в каденції. На пристрої форк "
       "у сталому режимі тримає рівно `hid_hz=1000`, `hid_jitter_max_us≈1.0–1.3 мс`, "
       "`hid_missed_ticks=0`. У таблиці вище вікно метрик узяте після двох повних секунд "
-      "після `app save`: одразу після стирання флеш-сектора трапляється один сплеск "
-      "~20 мс і `hid_missed_ticks=2`, бо блокувальне стирання зупиняє ядро (це стосується "
-      "і кожного автозбереження upstream-сумісними командами форку). `loop0_hz` форку "
+      "після `app save`: конфіг тепер append-only лог, тож звичайне збереження лише "
+      "програмує наступний слот без стирання сектора (сплеск ~8–9 мс і "
+      "`hid_missed_ticks=1`); стирання 4 КіБ сектора трапляється лише раз на 32 "
+      "збереження (~25 мс). `loop0_hz` форку "
       "≈1000 (тік HID-задачі), `loop1_hz` — ітерації читання UART із даними, "
       "`process_*_us` — час snapshot + PT1 + побудова репорту. Upstream не має "
       "фіксованого HID-тіку: шле репорти з циклу (`loop0_hz≈2400–2600`, "
@@ -869,7 +889,8 @@ def report(fork, up, md_path=None):
     row("Осі HID під час passthrough", json.dumps(pf["hid_axes_during_passthrough"]),
         json.dumps(pu["hid_axes_during_passthrough"]))
     row("Маркер дійшов до CDC", pf["marker_reached"], pu["marker_reached"])
-    row("Idle watchdog: зникнення COM, с", pf["watchdog_port_gone_s"], pu["watchdog_port_gone_s"])
+    row("Idle watchdog: reboot (HID стоп для форку / зникнення COM для upstream), с",
+        pf["watchdog_port_gone_s"], pu["watchdog_port_gone_s"])
     row("Status після reboot", json.dumps(pf["after_reboot_status"]),
         json.dumps(pu["after_reboot_status"]))
     row("Осі HID після reboot", json.dumps(pf["after_reboot_axes"]), json.dumps(pu["after_reboot_axes"]))
@@ -902,8 +923,10 @@ def report(fork, up, md_path=None):
     a("- **HID-каденція**: форк — фіксований тік 1 кГц (`hid_hz=1000`, `hid_jitter_max_us≈1.3`, "
       "`hid_missed_ticks=0`); upstream — вільний цикл `loop0_hz≈2400–2600` і репорти лише "
       "при активному лінку (без метрик HID-тіку).")
-    a("- **Конфіг**: форк має `app get config` (v2, magic+CRC32, 2 слоти по 4 КіБ), власні "
-      "JSON-сетери з ручним `app save` і `app reset` (повне скидання в RAM без "
+    a("- **Конфіг**: форк має `app get config` (v2, magic+CRC32, два 4 КіБ сектори як "
+      "append-only лог по 32 слоти: звичайне збереження лише програмує наступний слот без "
+      "стирання, стирання старого сектора — раз на 32 збереження, пошкоджені записи "
+      "пропускаються), власні JSON-сетери з ручним `app save` і `app reset` (повне скидання в RAM без "
       "автозбереження); upstream зберігає EEPROM (512 Б) автоматично після кожної зміни, "
       "`app get config`/`app save`/`app reset` немає, при невалідному EEPROM одразу пише "
       "factory defaults. Upstream-сумісні команди форку (`app set map`, `app set axis/button` "
