@@ -4,7 +4,7 @@
 //!   * composite USB: CDC-ACM CLI + HID gamepad (6x16-bit axes, 32 buttons)
 //!   * CRSF parsing via the `crsf` crate, single writer, no mutex/timeout dance
 //!   * timer-driven 1 kHz HID cadence, measured jitter, protocol-correct failsafe
-//!   * config (axes/buttons/deadband) persisted in the last two flash sectors
+//!   * config (axes/buttons/deadband/PT1 smoothing) persisted in the last two flash sectors
 //!   * CLI compatible with the companion app: status/channels/map/config/save
 //!   * `serialpassthrough` raw bridge for ELRS/Betaflight configurator workflows
 //!   * status LEDs: WS2812 on GP16 (upstream colors/brightness) + GP25 link LED
@@ -19,8 +19,9 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crsf_core::{
-    build_report_cfg, config_json, decode_config, encode_config, map_json, parse_passthrough_baud,
-    status_json, status_led_color, Channels, Config, LedColor, Metrics, DEFAULT_CONFIG, PROTO,
+    build_report_smoothed, config_json, cutoff_tenths, decode_config, encode_config, map_json,
+    parse_passthrough_baud, status_json, status_led_color, Channels, Config, LedColor, Metrics,
+    Smoother, CUTOFF_MAX_HZ, CUTOFF_MIN_HZ, DEFAULT_CONFIG, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -370,6 +371,7 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
     let mut window_count: u32 = 0;
     let mut window_jitter: u32 = 0;
     let mut window_missed: u32 = 0;
+    let mut smoother = Smoother::new();
 
     loop {
         next += Duration::from_millis(1);
@@ -377,6 +379,7 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
 
         let now = Instant::now();
         let dt_us = (now - last).as_micros() as u32;
+        let dt_s = dt_us as f32 / 1_000_000.0;
         last = now;
         if dt_us > 1500 {
             window_missed += 1;
@@ -385,7 +388,7 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
 
         let snap = snapshot();
         let cfg = config();
-        let report = build_report_cfg(&snap, &cfg);
+        let report = build_report_smoothed(&snap, &cfg, &mut smoother, dt_s);
 
         if hid.write(&report).await.is_ok() {
             window_count += 1;
@@ -414,7 +417,7 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
 /// Polls status at 100 Hz and writes the WS2812 only when the dimmed color
 /// changes. Blink phases come from uptime, so timing does not accumulate drift.
 /// Colors: passthrough orange 150 ms blink, failsafe red 500 ms blink, active
-/// link green (cyan once smoothing exists); brightness 40, GRB order.
+/// link green, or cyan while PT1 smoothing is enabled; brightness 40, GRB.
 #[embassy_executor::task]
 async fn led_task(
     mut ws2812: PioWs2812<'static, PIO0, 0, 1, Grb>,
@@ -427,7 +430,7 @@ async fn led_task(
         let color = status_led_color(
             PT_ACTIVE.load(Ordering::Relaxed),
             active,
-            false, // PT1 smoothing is not ported yet -> green, never cyan
+            config().smoothing,
             now_ms,
         );
         if last != Some(color) {
@@ -513,6 +516,22 @@ async fn passthrough_bridge(cdc: CdcAcmClass<'static, Driver<'static, USB>>) -> 
     }
 }
 
+fn parse_cutoff(value: &str) -> Result<f32, &'static str> {
+    let v: f32 = value.parse().map_err(|_| "bad cutoff")?;
+    if !v.is_finite() || !(CUTOFF_MIN_HZ..=CUTOFF_MAX_HZ).contains(&v) {
+        return Err("bad cutoff");
+    }
+    Ok(v)
+}
+
+fn parse_switch(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "1" | "on" | "true" => Ok(true),
+        "0" | "off" | "false" => Ok(false),
+        _ => Err("bad smoothing"),
+    }
+}
+
 fn apply_set(line: &str) -> Result<(), &'static str> {
     let mut it = line.split_whitespace();
     let _ = it.next(); // "app"
@@ -582,6 +601,12 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
             }
             cfg.deadband = v;
         }
+        (Some("smoothing"), Some(value)) => {
+            cfg.smoothing = parse_switch(value)?;
+        }
+        (Some("cutoff"), Some(value)) => {
+            cfg.cutoff_hz = parse_cutoff(value)?;
+        }
         _ => return Err("bad set command"),
     }
     set_config(cfg);
@@ -602,12 +627,14 @@ async fn handle_line(
         }
         "app get status" | "app get telemetry" | "status" => {
             let snap = snapshot();
-            let s = status_json(&snap, &metrics(), false);
+            let cfg = config();
+            let s = status_json(&snap, &metrics(), &cfg, false);
             reply(cdc, s.as_str()).await
         }
         "app get channels" => {
             let snap = snapshot();
-            let s = status_json(&snap, &metrics(), true);
+            let cfg = config();
+            let s = status_json(&snap, &metrics(), &cfg, true);
             reply(cdc, s.as_str()).await
         }
         "app get map" => {
@@ -646,6 +673,34 @@ async fn handle_line(
             embassy_rp::rom_data::reset_to_usb_boot(0, 0);
         }
         "version" => reply(cdc, "Betaflight / RP2040-CRSF-RS (fork) 0.2.0\r\n").await,
+        "set smoothing on" => {
+            let mut cfg = config();
+            cfg.smoothing = true;
+            set_config(cfg);
+            reply(cdc, "Smoothing: ON\r\n").await
+        }
+        "set smoothing off" => {
+            let mut cfg = config();
+            cfg.smoothing = false;
+            set_config(cfg);
+            reply(cdc, "Smoothing: OFF\r\n").await
+        }
+        _ if line.starts_with("set smoothing ") => reply_error(cdc, "bad smoothing").await,
+        _ if line.starts_with("set cutoff ") => {
+            let value = line["set cutoff ".len()..].trim();
+            match parse_cutoff(value) {
+                Ok(cutoff) => {
+                    let mut cfg = config();
+                    cfg.cutoff_hz = cutoff;
+                    set_config(cfg);
+                    let mut s: heapless::String<64> = heapless::String::new();
+                    let tenths = cutoff_tenths(cutoff);
+                    let _ = write!(s, "Cutoff: {}.{} Hz\r\n", tenths / 10, tenths % 10);
+                    reply(cdc, s.as_str()).await
+                }
+                Err(msg) => reply_error(cdc, msg).await,
+            }
+        }
         "exit" => reply(cdc, "{\"type\":\"error\",\"msg\":\"not_in_fork\"}\n").await,
         _ if line.starts_with("app set ") => match apply_set(line) {
             Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
@@ -732,7 +787,10 @@ async fn main(spawner: Spawner) {
     let (cfg, seq) = load_config(&mut flash);
     set_config(cfg);
     CONFIG_SEQ.store(seq, Ordering::Relaxed);
-    info!("config: seq={} deadband={}", seq, cfg.deadband);
+    info!(
+        "config: seq={} deadband={} smoothing={}",
+        seq, cfg.deadband, cfg.smoothing
+    );
 
     // --- USB: composite CDC (CLI) + HID (gamepad) ---
     let driver = Driver::new(p.USB, Irqs);

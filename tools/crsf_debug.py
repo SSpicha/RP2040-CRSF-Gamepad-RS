@@ -796,6 +796,126 @@ def run_tests(sim_port, pico_port, selftest_only=False):
             and axes == [0] * 6 and btn == 0,
             f"link={st.get('link_active')} age={st.get('last_packet_age_ms')} axes={axes} btn={btn:#x}")
 
+    # ---------------------------------------------------------------- 13
+    print("\n== 13. PT1 smoothing: CLI, step response, flash persistence, live toggle ==")
+
+    st = pico.json("app get status")
+    r.check("status reports smoothing defaults (off, 50 Hz)",
+            st.get("smoothing") is False and st.get("cutoff_hz") == 50.0
+            and st.get("deadband") == 4, str(st))
+    cfg = pico.json("app get config")
+    r.check("config reports smoothing defaults (off, 50.0)",
+            cfg.get("smoothing") is False and cfg.get("cutoff_hz") == 50.0
+            and cfg.get("version") == 2, f"v={cfg.get('version')} s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
+    seq_before = cfg.get("seq", 0)
+
+    bad = pico.json("app set cutoff 0")
+    r.check("cutoff 0 rejected", bad.get("type") == "error", str(bad))
+    bad = pico.json("app set cutoff 5000")
+    r.check("cutoff 5000 rejected (range 0.1..1000)", bad.get("type") == "error", str(bad))
+    bad = pico.json("app set smoothing maybe")
+    r.check("bad smoothing value rejected", bad.get("type") == "error", str(bad))
+
+    rep = pico.cmd("set cutoff 5")
+    r.check("legacy 'set cutoff 5' text reply", rep == "Cutoff: 5.0 Hz", repr(rep))
+    rep = pico.cmd("set smoothing on")
+    r.check("legacy 'set smoothing on' text reply", rep == "Smoothing: ON", repr(rep))
+    st = pico.json("app get status")
+    r.check("status reflects smoothing on @ 5 Hz",
+            st.get("smoothing") is True and abs(st.get("cutoff_hz", 0) - 5.0) < 0.01, str(st))
+    cfg = pico.json("app get config")
+    r.check("config reflects smoothing on @ 5 Hz",
+            cfg.get("smoothing") is True and abs(cfg.get("cutoff_hz", 0) - 5.0) < 0.01,
+            f"s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
+
+    def sample_step(axis_idx, raw, duration_ms=200, step_ms=12):
+        neutral(); settle(700)  # let a 5 Hz filter settle back to zero
+        vals = []
+        sim.set_channel(axis_idx, raw)
+        t0 = time.monotonic()
+        while (time.monotonic() - t0) * 1000.0 < duration_ms:
+            ax, _ = hid.decode()
+            vals.append(ax[axis_idx])
+            time.sleep(step_ms / 1000.0)
+        return vals
+
+    pos = sample_step(0, 1811)
+    pos_mid = [v for v in pos if 0 < v < 32767]
+    r.check("PT1 step up: many intermediate HID values, not an instant jump",
+            len(pos_mid) >= 5 and max(pos) < 32767 and pos[-1] > 20000,
+            f"n={len(pos_mid)} first={pos[:4]} last={pos[-1]}")
+    r.check("PT1 step up: output rises monotonically",
+            all(b >= a for a, b in zip(pos, pos[1:])), str(pos[:12]))
+    settle(900)
+    axes, _ = hid.decode()
+    r.check("PT1 step up: settles at full scale after ~1 s",
+            axes[0] in (32766, 32767), f"X={axes[0]}")
+
+    neg = sample_step(0, 172)
+    neg_mid = [v for v in neg if -32767 < v < 0]
+    r.check("PT1 step down: many intermediate values, monotonic, not instant",
+            len(neg_mid) >= 5 and min(neg) > -32767 and neg[-1] < -20000
+            and all(b <= a for a, b in zip(neg, neg[1:])),
+            f"n={len(neg_mid)} first={neg[:4]} last={neg[-1]}")
+    settle(900)
+    axes, _ = hid.decode()
+    r.check("PT1 step down: settles at full negative scale",
+            axes[0] in (-32767, -32766), f"X={axes[0]}")
+
+    neutral(); settle(100)
+    saved = pico.json("app save")
+    r.check("app save with smoothing on @ 5 Hz increments seq",
+            saved.get("saved") is True and saved.get("seq") == seq_before + 1, str(saved))
+
+    print("-- rebooting Pico to verify smoothing persistence (app reboot) --")
+    pico.cmd("app reboot")
+    pico.close(); hid.close()
+    time.sleep(0.6)
+    pico = wait_pico_ready()
+    hid = wait_hid()
+    sim.set_mode("good"); neutral(); settle(500)
+
+    cfg2 = pico.json("app get config")
+    r.check("smoothing on @ 5 Hz persisted across reboot",
+            cfg2.get("smoothing") is True and abs(cfg2.get("cutoff_hz", 0) - 5.0) < 0.01
+            and cfg2.get("seq") == saved.get("seq"),
+            f"s={cfg2.get('smoothing')} c={cfg2.get('cutoff_hz')} seq={cfg2.get('seq')}")
+
+    neutral(); settle(100)
+    sim.set_channel(0, 1811); settle(30)
+    axes, _ = hid.decode()
+    r.check("after reboot: HID uses saved smoothing (intermediate at 30 ms)",
+            0 < axes[0] < 28000, str(axes))
+    settle(900)
+    axes, _ = hid.decode()
+    r.check("after reboot: smoothed step reaches full scale", axes[0] in (32766, 32767), f"X={axes[0]}")
+
+    # Disable smoothing live: the next step must be immediate full scale.
+    neutral(); settle(700)
+    rep = pico.json("app set smoothing 0")
+    r.check("app set smoothing 0 accepted", rep.get("type") == "ok", str(rep))
+    st = pico.json("app get status")
+    r.check("status smoothing false after live toggle",
+            st.get("smoothing") is False and abs(st.get("cutoff_hz", 0) - 5.0) < 0.01, str(st))
+    neutral(); settle(60)
+    sim.set_channel(0, 1811); settle(80)
+    axes, _ = hid.decode()
+    r.check("smoothing off: step is instant full scale (32767/32766 parity)",
+            axes[0] in (32767, 32766), str(axes))
+
+    rep = pico.json("app set cutoff 50")
+    r.check("app set cutoff 50 accepted", rep.get("type") == "ok", str(rep))
+    st = pico.json("app get status")
+    r.check("status cutoff 50.0 after app set", abs(st.get("cutoff_hz", 0) - 50.0) < 0.01, str(st))
+    rst = pico.json("app reset")
+    saved2 = pico.json("app save")
+    cfg3 = pico.json("app get config")
+    r.check("reset restores smoothing defaults (off, 50.0) and saves",
+            rst.get("type") == "ok" and saved2.get("saved") is True
+            and cfg3.get("smoothing") is False and cfg3.get("cutoff_hz") == 50.0,
+            f"s={cfg3.get('smoothing')} c={cfg3.get('cutoff_hz')} saved={saved2}")
+    neutral(); settle(150)
+
     sim.set_mode("good"); neutral()
     sim.close(); hid.close(); pico.close()
     return r.summary()

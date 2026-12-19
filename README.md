@@ -19,25 +19,35 @@ that runs on the MCU.
 | CRSF parsing | ✅ | `crsf` 2.0.1 crate, `RcChannelsPacked` |
 | Axis scaling / deadband / invert | ✅ | parity with upstream C++ including 991-center asymmetry |
 | Buttons (16) with configurable channel + threshold | ✅ | default CH7..CH16 + CH7..CH12 repeat |
-| Failsafe after 500 ms without frames | ✅ | valid HID report: sticks centered, throttle −32767, no buttons |
+| PT1 axis smoothing (configurable cutoff, 0.1–1000 Hz) | ✅ | default off, 50 Hz; applies to the 6 axes at HID rate; state resets to failsafe report when link is inactive |
+| Failsafe after 500 ms without frames | ✅ | valid HID report: sticks centered, throttle −32767, buttons released (smoothing bypassed) |
 | Device metrics in status (`hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`) | ✅ | measured on device |
-| Config persistence in flash | ✅ | last two 4 KiB sectors, CRC32 record, alternating slots, verify-after-write |
+| Config persistence in flash | ✅ | last two 4 KiB sectors, CRC32 record v2 (99 B), alternating slots, verify-after-write; v1 records migrate with smoothing defaults |
 | CLI: `app get status/channels/map/config`, `app set ...`, `app save/reset/reboot` | ✅ | see protocol below |
 | `dfu` / `bootloader` | ✅ | ROM `reset_to_usb_boot` → `RPI-RP2` |
-| CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 107 checks |
+| CRSF simulator harness over USB-UART | ✅ | `tools/crsf_debug.py`, 131 checks |
 | `serialpassthrough` raw CDC↔UART bridge | ✅ | text reply + raw bytes, custom baud, 5 s idle watchdog + DTR-drop exit, HID stays at 1 kHz failsafe |
 | ELRS Configurator end-to-end (real receiver) | ⏳ | protocol shape matches upstream; verify with receiver |
-| WS2812 status LED on GP16 (upstream colors) + plain LED on GP25 | ✅ | PIO+DMA 800 kHz GRB, brightness 40: orange 150 ms blink = passthrough, red 500 ms blink = failsafe, green = active link (cyan when smoothing is ported); GP25 on while active |
-| Smoothing (PT1), profiles, Expo/rates | ⏳ | not ported yet |
+| WS2812 status LED on GP16 (upstream colors) + plain LED on GP25 | ✅ | PIO+DMA 800 kHz GRB, brightness 40: orange 150 ms blink = passthrough, red 500 ms blink = failsafe, green = active link, cyan = active link with smoothing; GP25 on while active |
+| Profiles, Expo/rates | ⏳ | not ported yet |
 | XInput / VID-PID spoof | ❌ | deliberately not implemented yet |
 
-Latest run on real hardware (RP2040 Pico + CH340 adapter, no receiver):
-**107/107 harness checks**, 17/17 host unit tests, `hid_hz=1000`,
-`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.4 ms`; passthrough verified
-bidirectionally at 420000 and 115200 baud (65/65 and 60/60 raw bytes exact),
-idle watchdog reboot measured at 5.03 s, CDC-close exit at 0.94 s.
-The WS2812 status task is flashed and its color/blink patterns are covered by
-host unit tests; no HID-rate impact (the same 107 checks pass).
+Latest verified run on real hardware (RP2040 Pico + CH340 adapter, no receiver):
+**131/131 harness checks**, **24/24 host unit tests**, `hid_hz=1000`,
+`hid_missed_ticks=0`, `hid_jitter_max_us≈1.0–1.3 ms` at idle/streaming
+(one 1.54 ms tick in a single 1 s window right after enabling smoothing under
+rapid CLI polling; cleared to 0 in the next window). PT1 smoothing is verified
+end-to-end over USB: 5 Hz cutoff yields 15 distinct intermediate HID values
+per 200 ms step (`0 → 9453 → 16683 → … → 32766`), monotonic in both directions,
+persists across `app save`/`app reboot`, and disabling it makes the next step
+instant. v1→v2 flash migration was verified on the first boot (v1 record
+seq 8 decoded as version 2, `smoothing=false`, `cutoff_hz=50.0`, axes/buttons
+preserved). Passthrough was verified bidirectionally at 420000 and 115200 baud
+(65/65 and 60/60 raw bytes exact), idle watchdog reboot measured at 5.03 s,
+CDC-close exit at 0.94 s. UF2 is 182272 B after replacing slow `f32` JSON
+formatting with integer tenths formatting. The previous firmware build was
+also confirmed working with a real CRSF receiver attached; a visual check of
+the cyan LED with smoothing on remains for the user.
 
 ## Layout
 
@@ -60,7 +70,7 @@ Prerequisites: Rust stable, `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 rustup target add thumbv6m-none-eabi
 cargo install elf2uf2-rs
 
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 17 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 24 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 ```
@@ -81,7 +91,8 @@ the bootloader (no BOOTSEL needed).
   common GND; logic is 3.3 V, brightness is fixed at 40/255.
   - orange blinking every 150 ms: passthrough mode;
   - red blinking every 500 ms: failsafe / no CRSF link;
-  - green: CRSF link active (cyan will indicate active + smoothing once PT1 is ported).
+  - green: CRSF link active, smoothing off;
+  - cyan: CRSF link active, smoothing on.
 - Plain LED on **GP25** (on-board Pico LED): on while the CRSF link is active,
   off in failsafe/passthrough. You can use either LED or both.
 
@@ -98,14 +109,25 @@ app get config                             -> full config + seq
 app set axis <0-5> ch|min|max|invert <v>
 app set button <0-15> ch|th <v>
 app set deadband <0-1000>
+app set smoothing 0|1|on|off|true|false     -> {"type":"ok"}
+app set cutoff <hz>                         -> {"type":"ok"} (0.1..1000)
 app reset                                  -> defaults in RAM (not saved until `app save`)
 app save                                   -> write config to flash, seq += 1, verified read-back
 app reboot                                 -> system reset (config reloads from flash)
 dfu | bootloader                           -> reboot to USB bootloader (RPI-RP2)
 serialpassthrough [baud]                   -> raw CDC <-> UART bridge, default 420000
 serialpassthrough <port> <baud>            -> same, Betaflight CLI style (last token = baud)
+set smoothing on|off                       -> upstream text reply: `Smoothing: ON|OFF`
+set cutoff <hz>                            -> upstream text reply: `Cutoff: <hz> Hz`
 version                                    -> Betaflight-style identification
 ```
+
+Status/config JSON include `deadband`, `smoothing` (bool) and `cutoff_hz`
+(float). Smoothing is a per-axis first-order low-pass filter
+(`rc = 1/(2π·cutoff)`, `alpha = dt/(rc + dt)`) evaluated at the 1 kHz HID tick
+with the measured tick `dt`; when the link is inactive/failsafe the HID report
+is the failsafe report and the filter state is reset to it, so recovery ramps
+from the failsafe axis values instead of jumping from a stale value.
 
 ### Passthrough mode (`serialpassthrough`)
 
@@ -124,8 +146,10 @@ Exit is automatic, back into gamepad mode at 420000 baud, by MCU reset on:
 Config in flash is untouched by passthrough.
 
 Config validation: min < max, values 0..2047, axis/button/channel indices in
-range. Flash record: magic `CRSF`, version 1, seq, 94 bytes total, CRC32;
-slots at offsets `0x1FE000` and `0x1FF000` (last 8 KiB of 2 MiB flash),
+range, cutoff finite and 0.1..=1000 Hz. Flash record: magic `CRSF`, version 2,
+seq, 99 bytes total (smoothing flag + f32 cutoff before CRC32); legacy 94-byte
+version 1 records are still decoded and get smoothing off / 50 Hz defaults.
+Slots at offsets `0x1FE000` and `0x1FF000` (last 8 KiB of 2 MiB flash),
 alternating writes so a failed save cannot destroy the previous record.
 
 ## Debugging without a receiver
@@ -140,7 +164,7 @@ python tools\crsf_debug.py --sim COMx      # Pico CDC auto-detected (VID 1209:00
 python tools\crsf_debug.py --selftest      # encoder checks only, no hardware
 ```
 
-Scenarios (107 checks):
+Scenarios (131 checks):
 
 1. Neutral stream: link up, HID ~1000 Hz, device metrics.
 2. Full axis sweep: each of 6 axes 1811 → +32767, 172 → −32767, others 0.
@@ -161,10 +185,16 @@ Scenarios (107 checks):
     reboot at ~5 s, gamepad restore; `serialpassthrough 0 115200` exact bytes
     at 115200; CDC close → reboot → CRSF/HID restored. (Needs both UART wires:
     adapter TX → GP1 and adapter RX ← GP0.)
+13. PT1 smoothing: default config/status fields (off, 50 Hz), invalid
+    smoothing/cutoff rejection, legacy `set smoothing on` / `set cutoff 5`
+    text replies, step response (many intermediate HID values, monotonic,
+    settles at full scale, both directions), `app save` + `app reboot`
+    persistence, live disable → instant step, `app reset` defaults. (Needs
+    both UART wires.)
 
 ## Next steps
 
 - Verify `serialpassthrough` against the real ELRS Configurator and a receiver.
-- More config fields: smoothing cutoff, expo/rates, profiles, button modes.
+- More config fields: expo/rates, profiles, button modes.
 - Board profiles / pin config, configurable LED pin/brightness.
 - Decide licensing with the upstream author before any public release.

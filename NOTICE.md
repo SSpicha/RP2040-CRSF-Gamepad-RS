@@ -34,6 +34,11 @@ absent; do not add one unilaterally.
 - Default AETR axis mapping and CH7..CH16 button mapping.
 - Axis scaling/deadband semantics, including the C++ integer asymmetry
   (center 991, spans 820/819).
+- PT1 axis smoothing behaviour (first-order low-pass with cutoff in Hz, range
+  0.1–1000, default 50 Hz) and CLI `set smoothing on|off` / `set cutoff <hz>`
+  text replies. Intentional difference: the Rust filter advances on the 1 kHz
+  HID tick and resets its state to the failsafe report while the link is
+  inactive, whereas the C++ loop filters only active frames.
 - Status LED semantics: WS2812 on GP16 with brightness 40; orange 150 ms blink
   in passthrough, red 500 ms blink in failsafe, cyan/green for active link
   with/without smoothing.

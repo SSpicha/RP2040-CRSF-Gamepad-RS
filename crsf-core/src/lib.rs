@@ -16,6 +16,9 @@ pub const DEADBAND: i32 = 4;
 pub const FAILSAFE_MS: u64 = 500;
 pub const BUTTON_TH: u16 = 1500;
 pub const PASSTHROUGH_DEFAULT_BAUD: u32 = 420_000;
+pub const SMOOTHING_DEFAULT_CUTOFF_HZ: f32 = 50.0;
+pub const CUTOFF_MIN_HZ: f32 = 0.1;
+pub const CUTOFF_MAX_HZ: f32 = 1000.0;
 /// Status LED brightness, same 0..255 scale as upstream `setBrightness(40)`.
 pub const LED_BRIGHTNESS: u8 = 40;
 
@@ -73,8 +76,12 @@ pub fn status_led_color(
 pub const PROTO: &str = "0.2.0-fork";
 
 pub const CONFIG_MAGIC: u32 = 0x4352_5346; // "CRSF"
-pub const CONFIG_VERSION: u16 = 1;
-pub const CONFIG_BYTES: usize = 94;
+pub const CONFIG_VERSION: u16 = 2;
+/// magic(4) + version(2) + seq(4) + deadband(2) + axes(30) + buttons(48)
+/// + smoothing(1) + cutoff f32(4) + crc32(4) = 99 bytes.
+pub const CONFIG_BYTES: usize = 99;
+/// Size of a version-1 record still accepted for migration.
+pub const CONFIG_V1_BYTES: usize = 94;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxisCfg {
@@ -90,11 +97,13 @@ pub struct ButtonCfg {
     pub th: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     pub axes: [AxisCfg; 6],
     pub buttons: [ButtonCfg; 16],
     pub deadband: u16,
+    pub smoothing: bool,
+    pub cutoff_hz: f32,
 }
 
 /// AETR default mapping, identical to the C++ `applyDefaultMapping()`.
@@ -127,8 +136,13 @@ pub const DEFAULT_BUTTONS: [ButtonCfg; 16] = [
     ButtonCfg { ch: 11, th: BUTTON_TH },
 ];
 
-pub const DEFAULT_CONFIG: Config =
-    Config { axes: AXES, buttons: DEFAULT_BUTTONS, deadband: DEADBAND as u16 };
+pub const DEFAULT_CONFIG: Config = Config {
+    axes: AXES,
+    buttons: DEFAULT_BUTTONS,
+    deadband: DEADBAND as u16,
+    smoothing: false,
+    cutoff_hz: SMOOTHING_DEFAULT_CUTOFF_HZ,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channels {
@@ -178,31 +192,31 @@ pub fn map_axis(raw: u16, cfg: &AxisCfg) -> i16 {
     map_axis_cfg(raw, cfg, DEADBAND as u16)
 }
 
-/// 16-byte HID report: 6 x i16 LE axes + u32 LE buttons.
-pub fn build_report_cfg(ch: &Channels, cfg: &Config) -> [u8; 16] {
-    let axes: [i16; 6] = if ch.is_active() {
-        [
-            map_axis_cfg(ch.ch[cfg.axes[0].ch], &cfg.axes[0], cfg.deadband),
-            map_axis_cfg(ch.ch[cfg.axes[1].ch], &cfg.axes[1], cfg.deadband),
-            map_axis_cfg(ch.ch[cfg.axes[2].ch], &cfg.axes[2], cfg.deadband),
-            map_axis_cfg(ch.ch[cfg.axes[3].ch], &cfg.axes[3], cfg.deadband),
-            map_axis_cfg(ch.ch[cfg.axes[4].ch], &cfg.axes[4], cfg.deadband),
-            map_axis_cfg(ch.ch[cfg.axes[5].ch], &cfg.axes[5], cfg.deadband),
-        ]
-    } else {
-        // Failsafe: sticks centered, throttle at minimum, no buttons.
-        [0, 0, -32767, 0, 0, 0]
-    };
+/// Failsafe HID axes: sticks centered, throttle at minimum.
+pub const FAILSAFE_AXES: [i16; 6] = [0, 0, -32767, 0, 0, 0];
 
+fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
+    [
+        map_axis_cfg(ch.ch[cfg.axes[0].ch], &cfg.axes[0], cfg.deadband),
+        map_axis_cfg(ch.ch[cfg.axes[1].ch], &cfg.axes[1], cfg.deadband),
+        map_axis_cfg(ch.ch[cfg.axes[2].ch], &cfg.axes[2], cfg.deadband),
+        map_axis_cfg(ch.ch[cfg.axes[3].ch], &cfg.axes[3], cfg.deadband),
+        map_axis_cfg(ch.ch[cfg.axes[4].ch], &cfg.axes[4], cfg.deadband),
+        map_axis_cfg(ch.ch[cfg.axes[5].ch], &cfg.axes[5], cfg.deadband),
+    ]
+}
+
+fn buttons_mask(ch: &Channels, cfg: &Config) -> u32 {
     let mut buttons: u32 = 0;
-    if ch.is_active() {
-        for (i, b) in cfg.buttons.iter().enumerate() {
-            if ch.ch[b.ch] > b.th {
-                buttons |= 1 << i;
-            }
+    for (i, b) in cfg.buttons.iter().enumerate() {
+        if ch.ch[b.ch] > b.th {
+            buttons |= 1 << i;
         }
     }
+    buttons
+}
 
+fn encode_report(axes: [i16; 6], buttons: u32) -> [u8; 16] {
     let mut report = [0u8; 16];
     for (i, a) in axes.iter().enumerate() {
         report[i * 2..i * 2 + 2].copy_from_slice(&a.to_le_bytes());
@@ -211,9 +225,89 @@ pub fn build_report_cfg(ch: &Channels, cfg: &Config) -> [u8; 16] {
     report
 }
 
+/// 16-byte HID report: 6 x i16 LE axes + u32 LE buttons (no smoothing).
+pub fn build_report_cfg(ch: &Channels, cfg: &Config) -> [u8; 16] {
+    if ch.is_active() {
+        encode_report(axis_targets(ch, cfg), buttons_mask(ch, cfg))
+    } else {
+        encode_report(FAILSAFE_AXES, 0)
+    }
+}
+
 /// Default-mapping wrapper (kept for tests and simple callers).
 pub fn build_report(ch: &Channels) -> [u8; 16] {
     build_report_cfg(ch, &DEFAULT_CONFIG)
+}
+
+/// Persistent PT1 state for the 6 axes (upstream `_lastValues[16]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Smoother {
+    last: [f32; 6],
+}
+
+impl Smoother {
+    /// Upstream starts with all zeros, so an enabled filter ramps in from 0.
+    pub const fn new() -> Self {
+        Self { last: [0.0; 6] }
+    }
+}
+
+/// 16-byte HID report with optional per-axis PT1 smoothing.
+///
+/// `dt_s` is the time since the previous tick (1 kHz HID task -> ~0.001).
+/// When smoothing is disabled the filter state tracks the mapped target, so
+/// enabling it later starts from the current stick position. While inactive
+/// (failsafe) the state is reset to `FAILSAFE_AXES`; on recovery the sticks
+/// therefore glide out of the failsafe report the host actually received.
+pub fn build_report_smoothed(
+    ch: &Channels,
+    cfg: &Config,
+    smoother: &mut Smoother,
+    dt_s: f32,
+) -> [u8; 16] {
+    if !ch.is_active() {
+        smoother.last = FAILSAFE_AXES.map(|v| v as f32);
+        return encode_report(FAILSAFE_AXES, 0);
+    }
+
+    let targets = axis_targets(ch, cfg);
+    let mut axes = targets;
+    if cfg.smoothing {
+        let mut cutoff = cfg.cutoff_hz;
+        if !cutoff.is_finite() {
+            cutoff = SMOOTHING_DEFAULT_CUTOFF_HZ;
+        }
+        cutoff = cutoff.clamp(CUTOFF_MIN_HZ, CUTOFF_MAX_HZ);
+        // Same degenerate-dt guard as upstream (dt > 100 ms -> nominal 1 ms).
+        let dt = if dt_s.is_finite() && dt_s > 0.0 && dt_s <= 0.1 {
+            dt_s
+        } else {
+            0.001
+        };
+        let rc = 1.0 / (2.0 * core::f32::consts::PI * cutoff);
+        let alpha = dt / (rc + dt);
+        for i in 0..6 {
+            let prev = smoother.last[i];
+            let v = prev + alpha * (targets[i] as f32 - prev);
+            smoother.last[i] = v;
+            axes[i] = v.clamp(-32767.0, 32767.0) as i16;
+        }
+    } else {
+        for i in 0..6 {
+            smoother.last[i] = targets[i] as f32;
+        }
+    }
+    encode_report(axes, buttons_mask(ch, cfg))
+}
+
+/// Cutoff rounded to tenths of a hertz for JSON output. Integer formatting
+/// avoids pulling `core::fmt::float` into the firmware (large and slow on
+/// Cortex-M0+); this cut the UF2 by ~30 KB.
+pub fn cutoff_tenths(cutoff_hz: f32) -> u32 {
+    if !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
+        return 0;
+    }
+    (cutoff_hz * 10.0 + 0.5) as u32
 }
 
 pub struct Metrics {
@@ -225,19 +319,24 @@ pub struct Metrics {
 pub fn status_json(
     channels: &Channels,
     metrics: &Metrics,
+    cfg: &Config,
     include_channels: bool,
 ) -> heapless::String<640> {
     let mut s: heapless::String<640> = heapless::String::new();
     let _ = write!(
         s,
-        "{{\"type\":\"status\",\"proto\":\"{}\",\"link_active\":{},\"last_packet_age_ms\":{},\"packets\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
+        "{{\"type\":\"status\",\"proto\":\"{}\",\"link_active\":{},\"last_packet_age_ms\":{},\"packets\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{}",
         PROTO,
         channels.is_active(),
         channels.last_age_ms.unwrap_or(999_999),
         channels.packets,
         metrics.hid_hz,
         metrics.jitter_max_us,
-        metrics.missed_ticks
+        metrics.missed_ticks,
+        cfg.deadband,
+        cfg.smoothing,
+        cutoff_tenths(cfg.cutoff_hz) / 10,
+        cutoff_tenths(cfg.cutoff_hz) % 10
     );
     if include_channels {
         let _ = s.push_str(",\"channels\":[");
@@ -291,7 +390,16 @@ pub fn map_json(cfg: &Config) -> heapless::String<1024> {
 
 pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
     let mut s: heapless::String<1024> = heapless::String::new();
-    let _ = write!(s, "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},", CONFIG_VERSION, seq, cfg.deadband);
+    let _ = write!(
+        s,
+        "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},",
+        CONFIG_VERSION,
+        seq,
+        cfg.deadband,
+        cfg.smoothing,
+        cutoff_tenths(cfg.cutoff_hz) / 10,
+        cutoff_tenths(cfg.cutoff_hz) % 10
+    );
     push_axes_json(&mut s, cfg);
     let _ = s.push(',');
     push_buttons_json(&mut s, cfg);
@@ -354,14 +462,19 @@ pub fn encode_config(cfg: &Config, seq: u32) -> [u8; CONFIG_BYTES] {
         out[p + 1..p + 3].copy_from_slice(&b.th.to_le_bytes());
         p += 3;
     }
+    out[p] = cfg.smoothing as u8;
+    out[p + 1..p + 5].copy_from_slice(&cfg.cutoff_hz.to_le_bytes());
+    p += 5;
     let crc = crc32(&out[..p]);
     out[p..p + 4].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
-/// Parse and validate a record. Returns `(config, seq)`.
+/// Parse and validate a record (version 2, or version 1 for migration).
+/// Version-1 records lack smoothing fields and decode with defaults
+/// (`smoothing = false`, `cutoff_hz = 50.0`).
 pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
-    if data.len() < CONFIG_BYTES {
+    if data.len() < CONFIG_V1_BYTES {
         return None;
     }
     let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -369,9 +482,16 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         return None;
     }
     let version = u16::from_le_bytes([data[4], data[5]]);
-    if version != CONFIG_VERSION {
-        return None;
-    }
+    let extended = match version {
+        1 => false,
+        2 => {
+            if data.len() < CONFIG_BYTES {
+                return None;
+            }
+            true
+        }
+        _ => return None,
+    };
     let seq = u32::from_le_bytes([data[6], data[7], data[8], data[9]]);
     let deadband = u16::from_le_bytes([data[10], data[11]]);
     if deadband > 1000 {
@@ -401,6 +521,19 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         }
         *b = ButtonCfg { ch, th };
         p += 3;
+    }
+
+    if extended {
+        if data[p] > 1 {
+            return None;
+        }
+        cfg.smoothing = data[p] != 0;
+        let cutoff = f32::from_le_bytes([data[p + 1], data[p + 2], data[p + 3], data[p + 4]]);
+        if !cutoff.is_finite() || !(CUTOFF_MIN_HZ..=CUTOFF_MAX_HZ).contains(&cutoff) {
+            return None;
+        }
+        cfg.cutoff_hz = cutoff;
+        p += 5;
     }
 
     let expected = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
@@ -486,12 +619,18 @@ mod tests {
         let mut ch = active([1000; 16]);
         ch.packets = 42;
         let m = Metrics { hid_hz: 1000, jitter_max_us: 120, missed_ticks: 0 };
-        let s = status_json(&ch, &m, false);
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 45.5;
+        let s = status_json(&ch, &m, &cfg, false);
         assert!(s.contains("\"type\":\"status\""));
         assert!(s.contains("\"link_active\":true"));
         assert!(s.contains("\"packets\":42"));
+        assert!(s.contains("\"deadband\":4"));
+        assert!(s.contains("\"smoothing\":true"));
+        assert!(s.contains("\"cutoff_hz\":45.5"));
         assert!(!s.contains("channels"));
-        let s = status_json(&ch, &m, true);
+        let s = status_json(&ch, &m, &DEFAULT_CONFIG, true);
         assert!(s.contains("\"channels\":[1000"));
         assert!(s.ends_with("]}"));
     }
@@ -515,11 +654,32 @@ mod tests {
 
     #[test]
     fn config_json_is_not_truncated() {
-        let s = config_json(&DEFAULT_CONFIG, 7);
-        assert!(s.starts_with("{\"type\":\"config\""));
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 45.0;
+        let s = config_json(&cfg, 7);
+        assert!(s.starts_with("{\"type\":\"config\",\"version\":2"));
         assert!(s.contains("\"seq\":7"));
+        assert!(s.contains("\"smoothing\":true"));
+        assert!(s.contains("\"cutoff_hz\":45.0"));
         assert!(s.contains("\"idx\":15"));
         assert!(s.ends_with("}]}"));
+    }
+
+    #[test]
+    fn cutoff_json_rounds_to_tenths() {
+        let mut cfg = DEFAULT_CONFIG;
+        let ch = active([CRSF_CENTER; 16]);
+        let m = Metrics { hid_hz: 1000, jitter_max_us: 0, missed_ticks: 0 };
+        for (hz, text) in [(0.1f32, "0.1"), (0.15, "0.2"), (33.3, "33.3"), (1000.0, "1000.0")] {
+            cfg.cutoff_hz = hz;
+            let mut want_cfg: heapless::String<32> = heapless::String::new();
+            let _ = write!(want_cfg, "\"cutoff_hz\":{text},");
+            assert!(config_json(&cfg, 0).contains(want_cfg.as_str()), "{hz}");
+            let mut want_st: heapless::String<32> = heapless::String::new();
+            let _ = write!(want_st, "\"cutoff_hz\":{text}}}");
+            assert!(status_json(&ch, &m, &cfg, false).contains(want_st.as_str()), "{hz}");
+        }
     }
 
     #[test]
@@ -530,10 +690,33 @@ mod tests {
         cfg.axes[5].ch = 9;
         cfg.buttons[0] = ButtonCfg { ch: 9, th: 1600 };
         cfg.deadband = 10;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 33.3;
         let bytes = encode_config(&cfg, 1234);
         let (back, seq) = decode_config(&bytes).expect("decode");
         assert_eq!(seq, 1234);
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn config_v1_migrates_with_smoothing_defaults() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.axes[0].max = 1500;
+        cfg.deadband = 10;
+        let v2 = encode_config(&cfg, 77);
+        // Version-1 layout: identical header/axes/buttons (first 90 bytes),
+        // version=1 and CRC over the first 90 bytes.
+        let mut v1 = [0u8; CONFIG_V1_BYTES];
+        v1[..90].copy_from_slice(&v2[..90]);
+        v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let crc = crc32(&v1[..90]);
+        v1[90..94].copy_from_slice(&crc.to_le_bytes());
+        let (back, seq) = decode_config(&v1).expect("v1 must migrate");
+        assert_eq!(seq, 77);
+        assert_eq!(back.axes[0].max, 1500);
+        assert_eq!(back.deadband, 10);
+        assert!(!back.smoothing);
+        assert_eq!(back.cutoff_hz, 50.0);
     }
 
     #[test]
@@ -551,6 +734,115 @@ mod tests {
         let mut bad = bytes;
         bad[4] ^= 0x02; // version
         assert!(decode_config(&bad).is_none());
+    }
+
+    #[test]
+    fn config_rejects_invalid_v2_fields_even_with_valid_crc() {
+        let fix_crc = |mut b: [u8; CONFIG_BYTES]| {
+            let crc = crc32(&b[..95]);
+            b[95..99].copy_from_slice(&crc.to_le_bytes());
+            b
+        };
+        let base = encode_config(&DEFAULT_CONFIG, 5);
+        // smoothing flag at [90] must be 0 or 1
+        let mut bad = base;
+        bad[90] = 2;
+        assert!(decode_config(&fix_crc(bad)).is_none());
+        // cutoff at [91..95] must be finite and within range
+        for cutoff in [f32::NAN, f32::INFINITY, 0.0, 0.05, 1000.5] {
+            let mut bad = base;
+            bad[91..95].copy_from_slice(&cutoff.to_le_bytes());
+            assert!(decode_config(&fix_crc(bad)).is_none(), "cutoff {cutoff} accepted");
+        }
+    }
+
+    #[test]
+    fn smoothing_off_is_instant_and_tracks_state() {
+        let mut sm = Smoother::new();
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        let r = build_report_smoothed(&active(raw), &DEFAULT_CONFIG, &mut sm, 0.001);
+        let axes: [i16; 6] = core::array::from_fn(|i| i16::from_le_bytes([r[i * 2], r[i * 2 + 1]]));
+        assert_eq!(axes[0], 32767);
+        // Enabling smoothing afterwards must start from the current target,
+        // not from the zero-initialised filter state.
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        let axes: [i16; 6] = core::array::from_fn(|i| i16::from_le_bytes([r[i * 2], r[i * 2 + 1]]));
+        assert_eq!(axes[0], 32767);
+    }
+
+    #[test]
+    fn smoothing_pt1_step_response() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 50.0;
+        let mut sm = Smoother::new();
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        let ch = active(raw);
+        let rc = 1.0f32 / (2.0 * core::f32::consts::PI * 50.0);
+        let alpha = 0.001f32 / (rc + 0.001f32);
+        let mut expected = 0.0f32;
+        let mut prev = 0i16;
+        let mut mid = 0i16;
+        for tick in 1..=100 {
+            let r = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+            let x = i16::from_le_bytes([r[0], r[1]]);
+            expected += alpha * (32767.0 - expected);
+            assert_eq!(x, expected as i16, "tick {tick}");
+            assert!(x >= prev, "PT1 must be monotonic for a step");
+            prev = x;
+            if tick == 1 {
+                mid = x;
+            }
+        }
+        assert!(mid > 0 && mid < 32767, "first tick must be intermediate: {mid}");
+        // Like the upstream f32 filter + (int16_t) cast, the last f32 step near
+        // full scale is below half an ULP, so it can settle at 32766.
+        assert!(prev >= 32766, "converges to target, got {prev}");
+    }
+
+    #[test]
+    fn smoothing_lower_cutoff_is_slower() {
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        let ch = active(raw);
+        let mut fast_cfg = DEFAULT_CONFIG;
+        fast_cfg.smoothing = true;
+        fast_cfg.cutoff_hz = 50.0;
+        let mut slow_cfg = fast_cfg;
+        slow_cfg.cutoff_hz = 5.0;
+        let mut fast = Smoother::new();
+        let mut slow = Smoother::new();
+        let f = build_report_smoothed(&ch, &fast_cfg, &mut fast, 0.001);
+        let s = build_report_smoothed(&ch, &slow_cfg, &mut slow, 0.001);
+        let fx = i16::from_le_bytes([f[0], f[1]]);
+        let sx = i16::from_le_bytes([s[0], s[1]]);
+        assert!(0 < sx && sx < fx && fx < 32767, "slow={sx}, fast={fx}");
+    }
+
+    #[test]
+    fn failsafe_resets_smoother_to_failsafe_axes() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 10.0;
+        let mut sm = Smoother::new();
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        let _ = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        let _ = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert!(sm.last[0] > 0.0);
+        let stale = Channels { ch: raw, last_age_ms: Some(FAILSAFE_MS + 1), packets: 1 };
+        let r = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        let axes: [i16; 6] = core::array::from_fn(|i| i16::from_le_bytes([r[i * 2], r[i * 2 + 1]]));
+        assert_eq!(axes, FAILSAFE_AXES);
+        assert_eq!(sm.last, [0.0, 0.0, -32767.0, 0.0, 0.0, 0.0]);
+        // Recovery must ramp up from the failsafe report, not the stale value.
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        let x = i16::from_le_bytes([r[0], r[1]]);
+        assert!(x > 0 && x < 2000, "recovery tick should start near 0, got {x}");
     }
 
     #[test]
