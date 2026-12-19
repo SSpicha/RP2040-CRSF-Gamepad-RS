@@ -9,6 +9,40 @@ HID gamepad with a CDC-ACM CLI, flash-persisted configuration, PT1 axis
 smoothing, `serialpassthrough`, an upstream-compatible CLI and a web companion.
 It is not a new upstream version — see [NOTICE.md](NOTICE.md).
 
+## Why this fork?
+
+- **Rust + embassy**: hardware-independent logic lives in a `#![no_std]` crate
+  (`crsf-core`) with host unit tests (including deterministic fuzz-style tests)
+  for the CRSF framer, mapping, smoothing, failsafe/hysteresis, config codec
+  and flash log; the firmware is an `embassy-rp` task set instead of one C++
+  loop.
+- **In-fork CRSF parser**: consumes exactly one frame per packet, so a
+  `LinkStatistics` frame arriving in the same UART read as an RC frame is no
+  longer dropped; it resyncs after noise and bad CRCs.
+- **1 kHz HID tick decoupled from USB IN writes**: the tick task only signals
+  the newest report and a separate sender task awaits the host, so a slow host
+  poll does not delay the timer. `hid_hz`, `hid_jitter_max_us` and
+  `hid_missed_ticks` report the actual cadence.
+- **Log-structured flash config**: saves append a 104-byte v3 record to one of
+  two 32-slot sectors — one page program (~8–11 ms HID tick) instead of an
+  erase-every-save (~20 ms), with a sector erase only once per 32 saves. A
+  torn newest record falls back to the previous one, upstream-format
+  mutations roll RAM back if the flash write fails, and v1/v2/single-record
+  layouts migrate automatically.
+- **Configurable failsafe and button hysteresis**: timeout 100–5000 ms
+  (default 500), optional hold-last-output failsafe, button hysteresis 0–500
+  counts (default 0 = upstream single threshold) — through the CLI and the
+  web companion.
+- **Web companion**: hosted on GitHub Pages (offline `?demo=1` demo), Web
+  Serial mapping editor with calibration wizard, AETR/TAER presets, map JSON
+  export/import, telemetry sparklines, Gamepad API HID test, settings and raw
+  CLI console; the single-file build is checked by CI (`cmp dist/index.html
+  companion-app.html`) and 22 Node tests.
+- **Upstream-CLI compatible where it matters**: telemetry subscription, `app
+  set map`, upstream `app set axis/button/defaults`, `exit`, `get ...` keep
+  upstream reply shapes and auto-save semantics; measured differences are in
+  [docs/upstream-comparison.md](docs/upstream-comparison.md).
+
 ## Quick start
 
 1. Download **`firmware.uf2`** from [Releases](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/releases/latest).
@@ -61,15 +95,20 @@ reboots into the bootloader without BOOTSEL.
 
 ## Wiring
 
+![Wiring diagram: Raspberry Pi Pico with a CRSF receiver or USB-UART adapter on GP1/GP0, an optional WS2812 on GP16 and USB to a PC](docs/images/wiring.svg)
+
 | Function | Pico pin | Notes |
 |---|---|---|
-| CRSF receiver / adapter TX | GP1 (pin 7) | UART0 RX, 420000 8N1 |
-| Adapter RX (passthrough, optional) | GP0 (pin 1) | UART0 TX |
-| WS2812 status LED data | GP16 (pin 21) | optional, GRB, 3.3 V logic, brightness 40 |
+| CRSF receiver / adapter TX | GP1 (physical pin 2) | UART0 RX, 420000 8N1 |
+| Adapter RX (passthrough, optional) | GP0 (physical pin 1) | UART0 TX |
+| WS2812 status LED data | GP16 (physical pin 21) | optional, GRB, 3.3 V logic, brightness 40 |
 | On-board LED | GP25 | on while the link is active |
+| GND | physical pin 3 (or any GND) | common ground for receiver, adapter and WS2812 |
 
 All devices share GND. Do not drive GP1 from the adapter and a receiver at the
 same time. Receiver: `TX → GP1`; USB-UART adapter: `TX → GP1`, `RX ← GP0`.
+The receiver's VCC goes to a Pico power pin (5 V VBUS/VSYS or 3V3 as the
+receiver requires); GP1 expects 3.3 V logic.
 
 ## Web companion
 
