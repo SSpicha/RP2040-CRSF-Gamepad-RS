@@ -1,9 +1,8 @@
 # RP2040-CRSF-Gamepad-RS (independent Rust fork)
 
 An **independent fork** of [SSpicha/RP2040-CRSF-to-USB-Gamepad](https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad)
-rewritten in Rust (embassy) for RP2040. It is not a new upstream version and
-is not affiliated with or endorsed by the upstream author. See
-[NOTICE.md](NOTICE.md) for attribution and licensing status before publishing.
+rewritten in Rust (embassy) for RP2040. It is not a new upstream version.
+See [NOTICE.md](NOTICE.md) for attribution and ownership notes.
 
 Goal: a cleaner, testable alternative implementation — composite USB
 (CDC-ACM CLI + HID gamepad), CRSF via the `crsf` crate, deterministic 1 kHz
@@ -47,8 +46,9 @@ preserved). Passthrough was verified bidirectionally at 420000 and 115200 baud
 (65/65 and 60/60 raw bytes exact), idle watchdog reboot measured at 5.03 s,
 CDC-close exit at 0.94 s. UF2 is 182272 B after replacing slow `f32` JSON
 formatting with integer tenths formatting. The previous firmware build was
-also confirmed working with a real CRSF receiver attached; a visual check of
-the cyan LED with smoothing on remains for the user.
+also confirmed working with a real CRSF receiver attached; the cyan LED with
+smoothing on was visually confirmed by the user. The hardware comparison
+against upstream C++ is in [docs/upstream-comparison.md](docs/upstream-comparison.md).
 
 ## Layout
 
@@ -200,4 +200,3 @@ Scenarios (131 checks):
 - Verify `serialpassthrough` against the real ELRS Configurator and a receiver.
 - More config fields: expo/rates, profiles, button modes.
 - Board profiles / pin config, configurable LED pin/brightness.
-- Decide licensing with the upstream author before any public release.
