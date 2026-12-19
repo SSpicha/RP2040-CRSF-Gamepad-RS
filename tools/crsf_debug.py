@@ -230,7 +230,7 @@ class PicoCli:
         if port is None:
             raise RuntimeError("Pico CDC port (VID 1209:0001) not found")
         self.port = port
-        self.ser = serial.Serial(port, 115200, timeout=0.05)
+        self.ser = serial.Serial(port, 115200, timeout=0.05, write_timeout=1.0)
         # The CDC interface shares the USB device with HID; after a reset the
         # first write may be eaten, so retry one ping.
         for _ in range(3):
@@ -287,7 +287,7 @@ class PicoCli:
 class Sim:
     def __init__(self, port, rate_hz=150.0):
         import serial
-        self.ser = serial.Serial(port, 420000, bytesize=8, parity="N", stopbits=1, timeout=0)
+        self.ser = serial.Serial(port, 420000, bytesize=8, parity="N", stopbits=1, timeout=0, write_timeout=0.5)
         self.lock = threading.Lock()
         self.ch = [CRSF_CENTER] * 16
         self.mode = "good"   # good | badcrc | silent | noisy_good
@@ -448,6 +448,11 @@ def run_tests(sim_port, pico_port, selftest_only=False):
 
     def settle(ms=180):
         time.sleep(ms / 1000.0)
+
+    # Start from saved factory defaults: a config left by the user (or by an
+    # interrupted earlier run) must not leak into the checks below.
+    pico.json("app reset")
+    pico.json("app save")
 
     # ---------------------------------------------------------------- 1
     print("\n== 1. neutral stream: link up, 1 kHz HID ==")

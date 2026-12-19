@@ -41,7 +41,7 @@ class Cli:
     def __init__(self, port):
         import serial
         self.port = port
-        self.ser = serial.Serial(port, 115200, timeout=0.05)
+        self.ser = serial.Serial(port, 115200, timeout=0.05, write_timeout=1.0)
         time.sleep(0.05)
         self.ser.reset_input_buffer()
 

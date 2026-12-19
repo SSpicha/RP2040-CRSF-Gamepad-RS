@@ -115,7 +115,9 @@ record layout are documented in [docs/cli.md](docs/cli.md).
 Prerequisites: Rust stable with the `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 42 host tests
+cargo fmt --all -- --check
+cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 48 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 python tools\crsf_debug.py --selftest                     # encoder self-test, no hardware
@@ -127,10 +129,12 @@ Hardware harness (Pico + USB-UART adapter on COM12, wiring above):
 python tools\crsf_debug.py --sim COMx      # 182 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 182/182 harness checks, 42/42 host unit tests, 17/17
+Latest verified state: 182/182 harness checks, 48/48 host unit tests, 17/17
 companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
-valid, HID 1000 Hz, 0 missed ticks). Test details and scenario list:
-[docs/testing.md](docs/testing.md).
+valid, HID 1000 Hz, 0 missed ticks). Pushing a `v*` tag runs the release
+workflow, which rebuilds `firmware.uf2` and `companion-app.html`, writes
+`SHA256SUMS.txt` and publishes them to GitHub Releases. Test details and
+scenario list: [docs/testing.md](docs/testing.md).
 
 ## Repository layout
 

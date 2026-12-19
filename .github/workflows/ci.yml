@@ -10,6 +10,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (crsf-core, all targets)
+        run: cargo clippy -p crsf-core --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
       - name: Unit tests on the host (same code that runs on RP2040)
         run: cargo test -p crsf-core --target x86_64-unknown-linux-gnu
       - name: CRSF frame encoder self-test (no hardware)
@@ -22,6 +29,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv6m-none-eabi
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (firmware, thumbv6m-none-eabi)
+        run: cargo clippy -p crsf-gamepad-rs --target thumbv6m-none-eabi -- -D warnings
       - name: Build RP2040 firmware
         run: cargo build --release -p crsf-gamepad-rs
 
@@ -43,3 +54,5 @@ jobs:
         run: npm test
       - name: Type-check and build single-file companion app
         run: npm run build
+      - name: Verify committed companion-app.html matches the build
+        run: cmp dist/index.html companion-app.html

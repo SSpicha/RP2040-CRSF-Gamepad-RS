@@ -37,7 +37,11 @@ impl LedColor {
 /// Dim a color like `Adafruit_NeoPixel::setBrightness` (`component * b >> 8`).
 pub fn scale_led(color: LedColor, brightness: u8) -> LedColor {
     let s = |c: u8| ((c as u16 * brightness as u16) >> 8) as u8;
-    LedColor { r: s(color.r), g: s(color.g), b: s(color.b) }
+    LedColor {
+        r: s(color.r),
+        g: s(color.g),
+        b: s(color.b),
+    }
 }
 
 /// Status color for the WS2812 on GP16, matching the upstream C++ patterns:
@@ -46,26 +50,29 @@ pub fn scale_led(color: LedColor, brightness: u8) -> LedColor {
 /// - active link: cyan (0,255,255) when smoothing is on, else green (0,255,0).
 ///
 /// All colors are scaled by `LED_BRIGHTNESS`; `now_ms` is the uptime in ms.
-pub fn status_led_color(
-    passthrough: bool,
-    active: bool,
-    smoothing: bool,
-    now_ms: u32,
-) -> LedColor {
+pub fn status_led_color(passthrough: bool, active: bool, smoothing: bool, now_ms: u32) -> LedColor {
     let raw = if passthrough {
-        if (now_ms / 150) % 2 != 0 {
-            LedColor { r: 255, g: 100, b: 0 }
+        if !(now_ms / 150).is_multiple_of(2) {
+            LedColor {
+                r: 255,
+                g: 100,
+                b: 0,
+            }
         } else {
             LedColor::OFF
         }
     } else if !active {
-        if (now_ms / 500) % 2 != 0 {
+        if !(now_ms / 500).is_multiple_of(2) {
             LedColor { r: 255, g: 0, b: 0 }
         } else {
             LedColor::OFF
         }
     } else if smoothing {
-        LedColor { r: 0, g: 255, b: 255 }
+        LedColor {
+            r: 0,
+            g: 255,
+            b: 255,
+        }
     } else {
         LedColor { r: 0, g: 255, b: 0 }
     };
@@ -108,32 +115,110 @@ pub struct Config {
 
 /// AETR default mapping, identical to the C++ `applyDefaultMapping()`.
 pub const AXES: [AxisCfg; 6] = [
-    AxisCfg { ch: 0, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // Roll     -> X
-    AxisCfg { ch: 1, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // Pitch    -> Y
-    AxisCfg { ch: 2, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // Throttle -> Z
-    AxisCfg { ch: 3, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // Yaw      -> Rx
-    AxisCfg { ch: 4, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // AUX1     -> Ry
-    AxisCfg { ch: 5, min: CRSF_MIN, max: CRSF_MAX, invert: false }, // AUX2     -> Rz
+    AxisCfg {
+        ch: 0,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // Roll     -> X
+    AxisCfg {
+        ch: 1,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // Pitch    -> Y
+    AxisCfg {
+        ch: 2,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // Throttle -> Z
+    AxisCfg {
+        ch: 3,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // Yaw      -> Rx
+    AxisCfg {
+        ch: 4,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // AUX1     -> Ry
+    AxisCfg {
+        ch: 5,
+        min: CRSF_MIN,
+        max: CRSF_MAX,
+        invert: false,
+    }, // AUX2     -> Rz
 ];
 
 /// Buttons 1..16 <- CH7..CH16, then CH7..CH12 again (as in the C++ defaults).
 pub const DEFAULT_BUTTONS: [ButtonCfg; 16] = [
-    ButtonCfg { ch: 6, th: BUTTON_TH },
-    ButtonCfg { ch: 7, th: BUTTON_TH },
-    ButtonCfg { ch: 8, th: BUTTON_TH },
-    ButtonCfg { ch: 9, th: BUTTON_TH },
-    ButtonCfg { ch: 10, th: BUTTON_TH },
-    ButtonCfg { ch: 11, th: BUTTON_TH },
-    ButtonCfg { ch: 12, th: BUTTON_TH },
-    ButtonCfg { ch: 13, th: BUTTON_TH },
-    ButtonCfg { ch: 14, th: BUTTON_TH },
-    ButtonCfg { ch: 15, th: BUTTON_TH },
-    ButtonCfg { ch: 6, th: BUTTON_TH },
-    ButtonCfg { ch: 7, th: BUTTON_TH },
-    ButtonCfg { ch: 8, th: BUTTON_TH },
-    ButtonCfg { ch: 9, th: BUTTON_TH },
-    ButtonCfg { ch: 10, th: BUTTON_TH },
-    ButtonCfg { ch: 11, th: BUTTON_TH },
+    ButtonCfg {
+        ch: 6,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 7,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 8,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 9,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 10,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 11,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 12,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 13,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 14,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 15,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 6,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 7,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 8,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 9,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 10,
+        th: BUTTON_TH,
+    },
+    ButtonCfg {
+        ch: 11,
+        th: BUTTON_TH,
+    },
 ];
 
 pub const DEFAULT_CONFIG: Config = Config {
@@ -172,7 +257,11 @@ pub fn crc8_dvb_s2(data: &[u8]) -> u8 {
     for &b in data {
         crc ^= b;
         for _ in 0..8 {
-            crc = if crc & 0x80 != 0 { (crc << 1) ^ 0xD5 } else { crc << 1 };
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0xD5
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -182,7 +271,11 @@ pub fn crc8_dvb_s2(data: &[u8]) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrsfFrame {
     RcChannels([u16; 16]),
-    LinkStatistics { rssi: u8, lq: u8, snr: i8 },
+    LinkStatistics {
+        rssi: u8,
+        lq: u8,
+        snr: i8,
+    },
     /// Well-formed frame of a type the fork does not interpret.
     Other(u8),
 }
@@ -193,9 +286,18 @@ pub struct CrsfParser {
     len: usize,
 }
 
+impl Default for CrsfParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CrsfParser {
     pub const fn new() -> Self {
-        Self { buf: [0; 128], len: 0 }
+        Self {
+            buf: [0; 128],
+            len: 0,
+        }
     }
 
     /// Append received bytes. The caller drains `next_frame()` after each
@@ -287,9 +389,19 @@ pub struct Channels {
     pub packets: u32,
 }
 
+impl Default for Channels {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Channels {
     pub const fn new() -> Self {
-        Self { ch: [CRSF_CENTER; 16], last_age_ms: None, packets: 0 }
+        Self {
+            ch: [CRSF_CENTER; 16],
+            last_age_ms: None,
+            packets: 0,
+        }
     }
 
     /// Failsafe condition: no frame for more than `FAILSAFE_MS`.
@@ -380,6 +492,12 @@ pub struct Smoother {
     last: [f32; 6],
 }
 
+impl Default for Smoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Smoother {
     /// Upstream starts with all zeros, so an enabled filter ramps in from 0.
     pub const fn new() -> Self {
@@ -465,7 +583,7 @@ impl RfStats {
 }
 
 /// Runtime metrics and derived values reported in `app get status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Metrics {
     // Fork-specific device metrics (kept for existing clients/harness).
     pub hid_hz: u32,
@@ -484,28 +602,6 @@ pub struct Metrics {
     pub transport_overflow: u32,
     pub transport_max_buffered: u32,
     pub mem_free: u32,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Self {
-            hid_hz: 0,
-            jitter_max_us: 0,
-            missed_ticks: 0,
-            uptime_ms: 0,
-            passthrough: false,
-            packet_rate_hz: 0,
-            rf: RfStats::default(),
-            loop0_hz: 0,
-            loop1_hz: 0,
-            process_avg_us: 0,
-            process_p95_us: 0,
-            process_max_us: 0,
-            transport_overflow: 0,
-            transport_max_buffered: 0,
-            mem_free: 0,
-        }
-    }
 }
 
 /// Port of upstream `calculateLinkQuality` / `calculateLinkQualityFromLq`:
@@ -547,14 +643,26 @@ pub fn status_json(
     let active = channels.is_active();
     // Upstream reports FAILSAFE_MS + 1 while inactive (never 999999).
     let last_age_ms: u32 = if active {
-        channels.last_age_ms.unwrap_or(FAILSAFE_MS + 1).min(u32::MAX as u64) as u32
+        channels
+            .last_age_ms
+            .unwrap_or(FAILSAFE_MS + 1)
+            .min(u32::MAX as u64) as u32
     } else {
         (FAILSAFE_MS + 1) as u32
     };
     let rf_valid = metrics.rf.is_valid();
-    let rf_age_reported = if rf_valid { metrics.rf.age_ms.unwrap_or(0) } else { 0 };
-    let quality =
-        link_quality_pct(metrics.packet_rate_hz, last_age_ms, active, metrics.rf.lq, metrics.rf.age_ms);
+    let rf_age_reported = if rf_valid {
+        metrics.rf.age_ms.unwrap_or(0)
+    } else {
+        0
+    };
+    let quality = link_quality_pct(
+        metrics.packet_rate_hz,
+        last_age_ms,
+        active,
+        metrics.rf.lq,
+        metrics.rf.age_ms,
+    );
     let tenths = cutoff_tenths(cfg.cutoff_hz);
     let _ = write!(
         s,
@@ -676,29 +784,33 @@ fn skip_json_ws(b: &[u8], i: &mut usize) {
     }
 }
 
-fn parse_json_key<'a>(b: &'a [u8], i: &mut usize) -> Result<&'a str, ()> {
+/// Error returned by [`parse_map_json`] for malformed or out-of-range maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapJsonError;
+
+fn parse_json_key<'a>(b: &'a [u8], i: &mut usize) -> Result<&'a str, MapJsonError> {
     skip_json_ws(b, i);
     if *i >= b.len() || b[*i] != b'"' {
-        return Err(());
+        return Err(MapJsonError);
     }
     *i += 1;
     let start = *i;
     while *i < b.len() && b[*i] != b'"' {
         let c = b[*i];
         if !(c.is_ascii_graphic()) || c == b'\\' || *i - start >= 32 {
-            return Err(());
+            return Err(MapJsonError);
         }
         *i += 1;
     }
     if *i >= b.len() {
-        return Err(());
+        return Err(MapJsonError);
     }
-    let key = core::str::from_utf8(&b[start..*i]).map_err(|_| ())?;
+    let key = core::str::from_utf8(&b[start..*i]).map_err(|_| MapJsonError)?;
     *i += 1;
     Ok(key)
 }
 
-fn parse_json_int(b: &[u8], i: &mut usize) -> Result<i64, ()> {
+fn parse_json_int(b: &[u8], i: &mut usize) -> Result<i64, MapJsonError> {
     skip_json_ws(b, i);
     let start = *i;
     if *i < b.len() && b[*i] == b'-' {
@@ -709,10 +821,10 @@ fn parse_json_int(b: &[u8], i: &mut usize) -> Result<i64, ()> {
         *i += 1;
     }
     if *i == digits || *i - start > 10 {
-        return Err(());
+        return Err(MapJsonError);
     }
-    let text = core::str::from_utf8(&b[start..*i]).map_err(|_| ())?;
-    text.parse::<i64>().map_err(|_| ())
+    let text = core::str::from_utf8(&b[start..*i]).map_err(|_| MapJsonError)?;
+    text.parse::<i64>().map_err(|_| MapJsonError)
 }
 
 fn apply_map_field(
@@ -721,7 +833,7 @@ fn apply_map_field(
     value: i64,
     seen_a: &mut u8,
     seen_b: &mut u16,
-) -> Result<(), ()> {
+) -> Result<(), MapJsonError> {
     let bytes = key.as_bytes();
     let mut split = 0usize;
     while split < bytes.len() && bytes[split].is_ascii_alphabetic() {
@@ -730,38 +842,38 @@ fn apply_map_field(
     if split == 0 || split == bytes.len() || !bytes[split..].iter().all(|c| c.is_ascii_digit()) {
         return Ok(()); // unknown key, like upstream's key-search parser
     }
-    let idx: usize = key[split..].parse().map_err(|_| ())?;
+    let idx: usize = key[split..].parse().map_err(|_| MapJsonError)?;
     let val = value;
     match &key[..split] {
         "a" if idx < 6 => {
             if !(0..=15).contains(&val) {
-                return Err(());
+                return Err(MapJsonError);
             }
             cfg.axes[idx].ch = val as usize;
             *seen_a |= 1 << idx;
         }
         "b" if idx < 16 => {
             if !(0..=15).contains(&val) {
-                return Err(());
+                return Err(MapJsonError);
             }
             cfg.buttons[idx].ch = val as usize;
             *seen_b |= 1 << idx;
         }
         "t" if idx < 16 => {
             if !(900..=1900).contains(&val) {
-                return Err(());
+                return Err(MapJsonError);
             }
             cfg.buttons[idx].th = val as u16;
         }
         "min" if idx < 6 => {
             if !(0..=2047).contains(&val) {
-                return Err(());
+                return Err(MapJsonError);
             }
             cfg.axes[idx].min = val as u16;
         }
         "max" if idx < 6 => {
             if !(0..=2047).contains(&val) {
-                return Err(());
+                return Err(MapJsonError);
             }
             cfg.axes[idx].max = val as u16;
         }
@@ -780,7 +892,7 @@ fn apply_map_field(
 /// Missing optional fields reset to upstream defaults, not the previous map.
 /// `base` keeps deadband/smoothing/cutoff. Fork limits min/max to 0..=2047 and
 /// requires min < max (the flash config validation rules).
-pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, ()> {
+pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, MapJsonError> {
     let mut cfg = *base;
     for a in cfg.axes.iter_mut() {
         a.min = CRSF_MIN;
@@ -796,7 +908,7 @@ pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, ()> {
     let mut i = 0usize;
     skip_json_ws(b, &mut i);
     if i >= b.len() || b[i] != b'{' {
-        return Err(());
+        return Err(MapJsonError);
     }
     i += 1;
     skip_json_ws(b, &mut i);
@@ -809,14 +921,14 @@ pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, ()> {
             let key = parse_json_key(b, &mut i)?;
             skip_json_ws(b, &mut i);
             if i >= b.len() || b[i] != b':' {
-                return Err(());
+                return Err(MapJsonError);
             }
             i += 1;
             let value = parse_json_int(b, &mut i)?;
             apply_map_field(&mut cfg, key, value, &mut seen_a, &mut seen_b)?;
             skip_json_ws(b, &mut i);
             if i >= b.len() {
-                return Err(());
+                return Err(MapJsonError);
             }
             match b[i] {
                 b',' => i += 1,
@@ -824,17 +936,17 @@ pub fn parse_map_json(json: &str, base: &Config) -> Result<Config, ()> {
                     i += 1;
                     break;
                 }
-                _ => return Err(()),
+                _ => return Err(MapJsonError),
             }
         }
     }
     skip_json_ws(b, &mut i);
     if i != b.len() || seen_a != 0x3F || seen_b != 0xFFFF {
-        return Err(());
+        return Err(MapJsonError);
     }
     for a in cfg.axes.iter() {
         if a.min >= a.max {
-            return Err(());
+            return Err(MapJsonError);
         }
     }
     Ok(cfg)
@@ -851,11 +963,11 @@ pub fn parse_passthrough_baud(line: &str) -> Result<u32, &'static str> {
     let last = args.last();
     let baud = match (first, last) {
         (None, _) => PASSTHROUGH_DEFAULT_BAUD,
-        (Some(tok), None) if tok == "0" => PASSTHROUGH_DEFAULT_BAUD,
+        (Some("0"), None) => PASSTHROUGH_DEFAULT_BAUD,
         (Some(tok), None) => tok.parse::<u32>().map_err(|_| "bad baud")?,
         (Some(_), Some(tok)) => tok.parse::<u32>().map_err(|_| "bad baud")?,
     };
-    if baud < 1200 || baud > 4_000_000 {
+    if !(1200..=4_000_000).contains(&baud) {
         return Err("bad baud");
     }
     Ok(baud)
@@ -870,7 +982,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -942,7 +1058,12 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         if ch >= 16 || min >= max || max > 2047 {
             return None;
         }
-        *a = AxisCfg { ch, min, max, invert: ch_byte & 0x80 != 0 };
+        *a = AxisCfg {
+            ch,
+            min,
+            max,
+            invert: ch_byte & 0x80 != 0,
+        };
         p += 5;
     }
 
@@ -1112,14 +1233,14 @@ impl ConfigLogPlanner {
         } else {
             // No valid record (fresh flash or only torn writes): append after
             // any garbage first, preferring sector A.
-            for s in 0..2 {
-                if self.next_slot[s] < FULL {
+            for (s, &next) in self.next_slot.iter().enumerate() {
+                if next < FULL {
                     return ConfigLogPlan {
                         config: DEFAULT_CONFIG,
                         seq: 0,
                         has_record: false,
                         write_sector: s as u8,
-                        write_slot: self.next_slot[s],
+                        write_slot: next,
                         erase_before_write: false,
                     };
                 }
@@ -1147,7 +1268,11 @@ mod tests {
     use super::*;
 
     fn active(ch: [u16; 16]) -> Channels {
-        Channels { ch, last_age_ms: Some(10), packets: 1 }
+        Channels {
+            ch,
+            last_age_ms: Some(10),
+            packets: 1,
+        }
     }
 
     #[test]
@@ -1217,7 +1342,13 @@ mod tests {
     fn status_json_shape() {
         let mut ch = active([1000; 16]);
         ch.packets = 42;
-        let m = Metrics { hid_hz: 1000, jitter_max_us: 120, missed_ticks: 0, uptime_ms: 1234, ..Default::default() };
+        let m = Metrics {
+            hid_hz: 1000,
+            jitter_max_us: 120,
+            missed_ticks: 0,
+            uptime_ms: 1234,
+            ..Default::default()
+        };
         let mut cfg = DEFAULT_CONFIG;
         cfg.smoothing = true;
         cfg.cutoff_hz = 45.5;
@@ -1231,13 +1362,28 @@ mod tests {
         assert!(!s.contains("channels"));
         // Upstream fields and fork metrics must all be present.
         for key in [
-            "\"proto\":\"0.2.0-fork\"", "\"uptime_ms\":1234", "\"mode\":\"gamepad\"",
-            "\"packet_rate_hz\":", "\"last_packet_age_ms\":", "\"link_quality_pct\":",
-            "\"rf_stats_valid\":false", "\"rf_lq_pct\":0", "\"rf_uplink_rssi_dbm\":-0",
-            "\"rf_uplink_snr_db\":0", "\"rf_stats_age_ms\":0", "\"deadband\":4",
-            "\"loop0_hz\":", "\"loop1_hz\":", "\"process_avg_us\":", "\"process_p95_us\":",
-            "\"process_max_us\":", "\"transport_overflow\":", "\"transport_max_buffered\":",
-            "\"mem_free\":", "\"hid_hz\":1000", "\"hid_jitter_max_us\":120",
+            "\"proto\":\"0.2.0-fork\"",
+            "\"uptime_ms\":1234",
+            "\"mode\":\"gamepad\"",
+            "\"packet_rate_hz\":",
+            "\"last_packet_age_ms\":",
+            "\"link_quality_pct\":",
+            "\"rf_stats_valid\":false",
+            "\"rf_lq_pct\":0",
+            "\"rf_uplink_rssi_dbm\":-0",
+            "\"rf_uplink_snr_db\":0",
+            "\"rf_stats_age_ms\":0",
+            "\"deadband\":4",
+            "\"loop0_hz\":",
+            "\"loop1_hz\":",
+            "\"process_avg_us\":",
+            "\"process_p95_us\":",
+            "\"process_max_us\":",
+            "\"transport_overflow\":",
+            "\"transport_max_buffered\":",
+            "\"mem_free\":",
+            "\"hid_hz\":1000",
+            "\"hid_jitter_max_us\":120",
             "\"hid_missed_ticks\":0",
         ] {
             assert!(s.contains(key), "status missing {key}: {s}");
@@ -1256,7 +1402,12 @@ mod tests {
             missed_ticks: 0,
             uptime_ms: u32::MAX,
             packet_rate_hz: 250,
-            rf: RfStats { rssi: 120, lq: 100, snr: -120, age_ms: Some(1999) },
+            rf: RfStats {
+                rssi: 120,
+                lq: 100,
+                snr: -120,
+                age_ms: Some(1999),
+            },
             loop0_hz: 1000,
             loop1_hz: 1000,
             process_avg_us: 1000,
@@ -1307,15 +1458,28 @@ mod tests {
     fn cutoff_json_rounds_to_tenths() {
         let mut cfg = DEFAULT_CONFIG;
         let ch = active([CRSF_CENTER; 16]);
-        let m = Metrics { hid_hz: 1000, jitter_max_us: 0, missed_ticks: 0, ..Default::default() };
-        for (hz, text) in [(0.1f32, "0.1"), (0.15, "0.2"), (33.3, "33.3"), (1000.0, "1000.0")] {
+        let m = Metrics {
+            hid_hz: 1000,
+            jitter_max_us: 0,
+            missed_ticks: 0,
+            ..Default::default()
+        };
+        for (hz, text) in [
+            (0.1f32, "0.1"),
+            (0.15, "0.2"),
+            (33.3, "33.3"),
+            (1000.0, "1000.0"),
+        ] {
             cfg.cutoff_hz = hz;
             let mut want_cfg: heapless::String<32> = heapless::String::new();
             let _ = write!(want_cfg, "\"cutoff_hz\":{text},");
             assert!(config_json(&cfg, 0).contains(want_cfg.as_str()), "{hz}");
             let mut want_st: heapless::String<32> = heapless::String::new();
             let _ = write!(want_st, "\"cutoff_hz\":{text},");
-            assert!(status_json(&ch, &m, &cfg, false).contains(want_st.as_str()), "{hz}");
+            assert!(
+                status_json(&ch, &m, &cfg, false).contains(want_st.as_str()),
+                "{hz}"
+            );
         }
     }
 
@@ -1362,7 +1526,10 @@ mod tests {
         for i in 0..CONFIG_BYTES {
             let mut bad = bytes;
             bad[i] ^= 0x01;
-            assert!(decode_config(&bad).is_none(), "byte {i} corruption accepted");
+            assert!(
+                decode_config(&bad).is_none(),
+                "byte {i} corruption accepted"
+            );
         }
         assert!(decode_config(&bytes[..CONFIG_BYTES - 1]).is_none());
         let mut bad = bytes;
@@ -1389,7 +1556,10 @@ mod tests {
         for cutoff in [f32::NAN, f32::INFINITY, 0.0, 0.05, 1000.5] {
             let mut bad = base;
             bad[91..95].copy_from_slice(&cutoff.to_le_bytes());
-            assert!(decode_config(&fix_crc(bad)).is_none(), "cutoff {cutoff} accepted");
+            assert!(
+                decode_config(&fix_crc(bad)).is_none(),
+                "cutoff {cutoff} accepted"
+            );
         }
     }
 
@@ -1435,7 +1605,10 @@ mod tests {
                 mid = x;
             }
         }
-        assert!(mid > 0 && mid < 32767, "first tick must be intermediate: {mid}");
+        assert!(
+            mid > 0 && mid < 32767,
+            "first tick must be intermediate: {mid}"
+        );
         // Like the upstream f32 filter + (int16_t) cast, the last f32 step near
         // full scale is below half an ULP, so it can settle at 32766.
         assert!(prev >= 32766, "converges to target, got {prev}");
@@ -1471,7 +1644,11 @@ mod tests {
         let _ = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
         let _ = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
         assert!(sm.last[0] > 0.0);
-        let stale = Channels { ch: raw, last_age_ms: Some(FAILSAFE_MS + 1), packets: 1 };
+        let stale = Channels {
+            ch: raw,
+            last_age_ms: Some(FAILSAFE_MS + 1),
+            packets: 1,
+        };
         let r = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
         let axes: [i16; 6] = core::array::from_fn(|i| i16::from_le_bytes([r[i * 2], r[i * 2 + 1]]));
         assert_eq!(axes, FAILSAFE_AXES);
@@ -1479,7 +1656,10 @@ mod tests {
         // Recovery must ramp up from the failsafe report, not the stale value.
         let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
         let x = i16::from_le_bytes([r[0], r[1]]);
-        assert!(x > 0 && x < 2000, "recovery tick should start near 0, got {x}");
+        assert!(
+            x > 0 && x < 2000,
+            "recovery tick should start near 0, got {x}"
+        );
     }
 
     #[test]
@@ -1487,22 +1667,57 @@ mod tests {
         assert_eq!(parse_passthrough_baud("serialpassthrough"), Ok(420_000));
         assert_eq!(parse_passthrough_baud("serialpassthrough 0"), Ok(420_000));
         // Single token = baud (upstream ignored it, our CLI documents it).
-        assert_eq!(parse_passthrough_baud("serialpassthrough 115200"), Ok(115200));
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 115200"),
+            Ok(115200)
+        );
         // Betaflight CLI style: last token is the baud.
-        assert_eq!(parse_passthrough_baud("serialpassthrough 0 420000"), Ok(420_000));
-        assert_eq!(parse_passthrough_baud("serialpassthrough 1 230400"), Ok(230_400));
-        assert_eq!(parse_passthrough_baud("serialpassthrough 50"), Err("bad baud"));
-        assert_eq!(parse_passthrough_baud("serialpassthrough nope"), Err("bad baud"));
-        assert_eq!(parse_passthrough_baud("serialpassthrough 0 nope"), Err("bad baud"));
-        assert_eq!(parse_passthrough_baud("serialpassthrough 0 99999999"), Err("bad baud"));
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 0 420000"),
+            Ok(420_000)
+        );
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 1 230400"),
+            Ok(230_400)
+        );
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 50"),
+            Err("bad baud")
+        );
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough nope"),
+            Err("bad baud")
+        );
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 0 nope"),
+            Err("bad baud")
+        );
+        assert_eq!(
+            parse_passthrough_baud("serialpassthrough 0 99999999"),
+            Err("bad baud")
+        );
     }
 
     #[test]
     fn status_led_patterns_match_upstream() {
         let green = scale_led(LedColor { r: 0, g: 255, b: 0 }, LED_BRIGHTNESS);
-        let cyan = scale_led(LedColor { r: 0, g: 255, b: 255 }, LED_BRIGHTNESS);
+        let cyan = scale_led(
+            LedColor {
+                r: 0,
+                g: 255,
+                b: 255,
+            },
+            LED_BRIGHTNESS,
+        );
         let red = scale_led(LedColor { r: 255, g: 0, b: 0 }, LED_BRIGHTNESS);
-        let orange = scale_led(LedColor { r: 255, g: 100, b: 0 }, LED_BRIGHTNESS);
+        let orange = scale_led(
+            LedColor {
+                r: 255,
+                g: 100,
+                b: 0,
+            },
+            LED_BRIGHTNESS,
+        );
         assert_eq!((green.g, red.r, orange.r, orange.g), (39, 39, 39, 15));
 
         // Active link: solid green, or cyan when smoothing is enabled.
@@ -1545,7 +1760,10 @@ mod tests {
     #[test]
     fn status_inactive_reports_upstream_age_and_zero_quality() {
         let ch = Channels::new();
-        let m = Metrics { packet_rate_hz: 150, ..Default::default() };
+        let m = Metrics {
+            packet_rate_hz: 150,
+            ..Default::default()
+        };
         let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
         assert!(s.contains("\"link_active\":false"));
         assert!(s.contains("\"last_packet_age_ms\":501"), "{s}");
@@ -1579,7 +1797,12 @@ mod tests {
         ch.last_age_ms = Some(4);
         let m = Metrics {
             packet_rate_hz: 150,
-            rf: RfStats { rssi: 72, lq: 90, snr: -6, age_ms: Some(100) },
+            rf: RfStats {
+                rssi: 72,
+                lq: 90,
+                snr: -6,
+                age_ms: Some(100),
+            },
             ..Default::default()
         };
         let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
@@ -1592,7 +1815,12 @@ mod tests {
         // Stale RF stats: invalid, age printed as 0, link quality falls back.
         let m = Metrics {
             packet_rate_hz: 150,
-            rf: RfStats { rssi: 72, lq: 90, snr: -6, age_ms: Some(2500) },
+            rf: RfStats {
+                rssi: 72,
+                lq: 90,
+                snr: -6,
+                age_ms: Some(2500),
+            },
             ..Default::default()
         };
         let s = status_json(&ch, &m, &DEFAULT_CONFIG, false);
@@ -1620,19 +1848,24 @@ mod tests {
             );
         }
         for i in 0..16 {
-            let _ = write!(json, "\"b{i}\":{},\"t{i}\":{},", (i * 3) % 16, 1000 + i * 10);
+            let _ = write!(
+                json,
+                "\"b{i}\":{},\"t{i}\":{},",
+                (i * 3) % 16,
+                1000 + i * 10
+            );
         }
         let _ = json.push_str("\"unknown\":123}");
         let cfg = parse_map_json(&json, &base).expect("valid map");
-        for i in 0..6 {
-            assert_eq!(cfg.axes[i].ch, (i + 1) % 16);
-            assert_eq!(cfg.axes[i].min, 200 + i as u16 * 10);
-            assert_eq!(cfg.axes[i].max, 1700 + i as u16 * 10);
-            assert_eq!(cfg.axes[i].invert, i % 2 == 0);
+        for (i, a) in cfg.axes.iter().enumerate() {
+            assert_eq!(a.ch, (i + 1) % 16);
+            assert_eq!(a.min, 200 + i as u16 * 10);
+            assert_eq!(a.max, 1700 + i as u16 * 10);
+            assert_eq!(a.invert, i % 2 == 0);
         }
-        for i in 0..16 {
-            assert_eq!(cfg.buttons[i].ch, (i * 3) % 16);
-            assert_eq!(cfg.buttons[i].th, 1000 + i as u16 * 10);
+        for (i, b) in cfg.buttons.iter().enumerate() {
+            assert_eq!(b.ch, (i * 3) % 16);
+            assert_eq!(b.th, 1000 + i as u16 * 10);
         }
         assert_eq!(cfg.deadband, 9);
         assert!(cfg.smoothing);
@@ -1776,7 +2009,11 @@ mod tests {
         p.push_bytes(&ls);
         assert_eq!(
             p.next_frame(),
-            Some(Ok(CrsfFrame::LinkStatistics { rssi: 16, lq: 99, snr: -105 }))
+            Some(Ok(CrsfFrame::LinkStatistics {
+                rssi: 16,
+                lq: 99,
+                snr: -105
+            }))
         );
         assert_eq!(p.next_frame(), None);
     }
@@ -1784,8 +2021,8 @@ mod tests {
     #[test]
     fn crsf_parser_decodes_packed_channels() {
         let mut ch = [0u16; 16];
-        for i in 0..16 {
-            ch[i] = ((i * 137 + 11) & 0x7FF) as u16;
+        for (i, slot) in ch.iter_mut().enumerate() {
+            *slot = ((i * 137 + 11) & 0x7FF) as u16;
         }
         ch[0] = 172;
         ch[1] = 992;
@@ -1818,7 +2055,11 @@ mod tests {
         assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
         assert_eq!(
             p.next_frame(),
-            Some(Ok(CrsfFrame::LinkStatistics { rssi: 72, lq: 90, snr: -6 }))
+            Some(Ok(CrsfFrame::LinkStatistics {
+                rssi: 72,
+                lq: 90,
+                snr: -6
+            }))
         );
         assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::RcChannels(ch))));
         assert_eq!(p.next_frame(), None);
@@ -1834,7 +2075,14 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 3);
-        assert_eq!(got[1], CrsfFrame::LinkStatistics { rssi: 72, lq: 90, snr: -6 });
+        assert_eq!(
+            got[1],
+            CrsfFrame::LinkStatistics {
+                rssi: 72,
+                lq: 90,
+                snr: -6
+            }
+        );
     }
 
     #[test]
@@ -1854,7 +2102,9 @@ mod tests {
         // Noise prefix from the harness' "noisy_good" mode (contains a fake
         // sync byte 0xC8 with an invalid length byte 0xFF), then the frame.
         let mut noisy: heapless::Vec<u8, 128> = heapless::Vec::new();
-        noisy.extend_from_slice(&[0x00, 0xFF, 0xC8, 0xFF, 0x12]).unwrap();
+        noisy
+            .extend_from_slice(&[0x00, 0xFF, 0xC8, 0xFF, 0x12])
+            .unwrap();
         noisy.extend_from_slice(&good).unwrap();
         let mut p = CrsfParser::new();
         p.push_bytes(&noisy);
@@ -1885,7 +2135,10 @@ mod tests {
             }
         }
         assert!(errors >= 1, "corrupt CRC must be reported");
-        assert_eq!(parsed, 1, "the valid frame after the corrupt one must parse");
+        assert_eq!(
+            parsed, 1,
+            "the valid frame after the corrupt one must parse"
+        );
         assert_eq!(p.buffered(), 0);
     }
 
@@ -1912,7 +2165,10 @@ mod tests {
         // Known type with an unexpected payload size is ignored as Other.
         let short_rc = build_crsf_frame(0xC8, CRSF_TYPE_RC_CHANNELS_PACKED, &[0; 10]);
         p.push_bytes(&short_rc);
-        assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::Other(CRSF_TYPE_RC_CHANNELS_PACKED))));
+        assert_eq!(
+            p.next_frame(),
+            Some(Ok(CrsfFrame::Other(CRSF_TYPE_RC_CHANNELS_PACKED)))
+        );
     }
 
     // ---- append-only config log ----
@@ -1928,7 +2184,10 @@ mod tests {
 
     impl ConfigFlashSim {
         fn new() -> Self {
-            Self { sectors: [[0xFF; SECTOR_BYTES]; 2], erases: 0 }
+            Self {
+                sectors: [[0xFF; SECTOR_BYTES]; 2],
+                erases: 0,
+            }
         }
 
         fn slot(&self, sector: usize, slot: usize) -> &[u8] {
@@ -1981,7 +2240,10 @@ mod tests {
         assert!(!plan.has_record);
         assert_eq!(plan.seq, 0);
         assert_eq!(plan.config, DEFAULT_CONFIG);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 0, false)
+        );
     }
 
     #[test]
@@ -1999,13 +2261,19 @@ mod tests {
             assert_eq!(plan.seq, seq);
             assert_eq!(plan.config, cfg);
             if i + 1 < CONFIG_SLOTS_PER_SECTOR {
-                assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, i + 1, false));
+                assert_eq!(
+                    (plan.write_sector, plan.write_slot, plan.erase_before_write),
+                    (0, i + 1, false)
+                );
             }
         }
         assert_eq!(sim.erases, 0);
         // Sector A is full: switch to sector B slot 0, still erased -> no erase.
         let plan = sim.plan();
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (1, 0, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (1, 0, false)
+        );
         seq = sim.save(&cfg, seq);
         assert_eq!(seq, 33);
         assert_eq!(sim.erases, 0);
@@ -2019,7 +2287,10 @@ mod tests {
         assert_eq!(sim.plan().config, cfg);
         // Both sectors full -> save 65 erases the older sector (A) and writes A slot 0.
         let plan = sim.plan();
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, true));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 0, true)
+        );
         cfg.deadband = 9;
         seq = sim.save(&cfg, seq);
         assert_eq!(seq, 65);
@@ -2027,7 +2298,10 @@ mod tests {
         let plan = sim.plan();
         assert_eq!(plan.seq, 65);
         assert_eq!(plan.config, cfg);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 1, false)
+        );
         // Sector B still holds seq 64 as the previous good record.
         let mut best_b = 0;
         for slot in 0..CONFIG_SLOTS_PER_SECTOR {
@@ -2056,7 +2330,10 @@ mod tests {
         assert!(plan.has_record);
         assert_eq!(plan.seq, 51);
         assert_eq!(plan.config, newest);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (1, 1, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (1, 1, false)
+        );
 
         // Appending slot 1 shares the 256-byte flash page with slot 0; NOR
         // programming only clears bits in slot 1, the old record stays valid.
@@ -2090,7 +2367,10 @@ mod tests {
         assert_eq!(plan.config.deadband, 10);
         assert!(!plan.config.smoothing);
         assert_eq!(plan.config.cutoff_hz, 50.0);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 1, false)
+        );
 
         // The next save writes a v2 record after the migrated one.
         let seq = sim.save(&plan.config, plan.seq);
@@ -2118,7 +2398,10 @@ mod tests {
         assert_eq!(plan.seq, 1);
         assert_eq!(plan.config, cfg);
         // The torn slot is skipped (never overwritten in place), no erase.
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 2, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 2, false)
+        );
 
         // The next save goes after the torn slot and becomes the newest.
         let mut cfg2 = cfg;
@@ -2137,7 +2420,10 @@ mod tests {
         let plan = sim.plan();
         assert_eq!(plan.seq, 1);
         assert_eq!(plan.config, cfg);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 3, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 3, false)
+        );
     }
 
     #[test]
@@ -2149,7 +2435,10 @@ mod tests {
         assert!(!plan.has_record);
         assert_eq!(plan.config, DEFAULT_CONFIG);
         assert_eq!(plan.seq, 0);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 1, false)
+        );
         let mut cfg = DEFAULT_CONFIG;
         cfg.deadband = 3;
         let seq = sim.save(&cfg, 0);
@@ -2169,12 +2458,302 @@ mod tests {
         let plan = sim.plan();
         assert!(!plan.has_record);
         assert_eq!(plan.config, DEFAULT_CONFIG);
-        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, true));
+        assert_eq!(
+            (plan.write_sector, plan.write_slot, plan.erase_before_write),
+            (0, 0, true)
+        );
         let seq = sim.save(&cfg, 0);
         assert_eq!(seq, 1);
         assert_eq!(sim.erases, 1);
         assert_eq!(sim.plan().seq, 1);
         assert_eq!(sim.plan().config, cfg);
         assert_eq!((sim.plan().write_sector, sim.plan().write_slot), (0, 1));
+    }
+
+    // ---- deterministic fuzz-style robustness tests ----
+
+    /// Tiny xorshift64 PRNG so the robustness tests are deterministic and
+    /// dependency-free.
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 32) as u8
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            ((self.next_u64() >> 32) as u32) % n
+        }
+
+        fn bytes(&mut self, len: usize) -> heapless::Vec<u8, 256> {
+            let mut out: heapless::Vec<u8, 256> = heapless::Vec::new();
+            for _ in 0..len.min(256) {
+                let _ = out.push(self.byte());
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn crsf_parser_survives_random_streams_and_decodes_valid_frames() {
+        let mut rng = XorShift64::new(0x1234_5678_9ABC_DEF0);
+        for round in 0..50u16 {
+            let mut parser = CrsfParser::new();
+            let ch: [u16; 16] =
+                core::array::from_fn(|i| ((i * 131 + round as usize * 7) & 0x7FF) as u16);
+            let rssi = 60 + (round % 40) as u8;
+            let rc = rc_test_frame(&ch);
+            let ls = ls_test_frame(rssi, 95, -7);
+            let expected = [
+                CrsfFrame::RcChannels(ch),
+                CrsfFrame::LinkStatistics {
+                    rssi,
+                    lq: 95,
+                    snr: -7,
+                },
+            ];
+
+            // Build a noisy byte stream around the two valid frames.
+            let mut stream: heapless::Vec<u8, 256> = heapless::Vec::new();
+            for _ in 0..rng.below(20) {
+                let _ = stream.push(rng.byte());
+            }
+            stream.extend_from_slice(&rc).unwrap();
+            for _ in 0..rng.below(20) {
+                let _ = stream.push(rng.byte());
+            }
+            stream.extend_from_slice(&ls).unwrap();
+            for _ in 0..rng.below(20) {
+                let _ = stream.push(rng.byte());
+            }
+
+            // Feed in random chunk sizes and collect every frame yielded.
+            let mut decoded: heapless::Vec<CrsfFrame, 8> = heapless::Vec::new();
+            let mut pos = 0usize;
+            let mut calls = 0usize;
+            while pos < stream.len() {
+                let end = (pos + 1 + rng.below(48) as usize).min(stream.len());
+                parser.push_bytes(&stream[pos..end]);
+                pos = end;
+                while let Some(res) = parser.next_frame() {
+                    calls += 1;
+                    assert!(
+                        calls <= 8 * (stream.len() + 8),
+                        "parser did not make progress"
+                    );
+                    if let Ok(frame) = res {
+                        if matches!(
+                            frame,
+                            CrsfFrame::RcChannels(_) | CrsfFrame::LinkStatistics { .. }
+                        ) {
+                            decoded.push(frame).unwrap();
+                        }
+                    }
+                    assert!(parser.buffered() <= 128);
+                }
+            }
+            // Both injected frames must be decoded in order (random garbage may
+            // very rarely decode as an extra frame, which is fine).
+            let mut want = 0usize;
+            for frame in decoded.iter() {
+                if want < expected.len() && *frame == expected[want] {
+                    want += 1;
+                }
+            }
+            assert_eq!(want, expected.len(), "round {round}: injected frames lost");
+        }
+    }
+
+    #[test]
+    fn crsf_parser_survives_pure_random_garbage() {
+        let mut rng = XorShift64::new(0xDEAD_BEEF_CAFE_F00D);
+        for _ in 0..200 {
+            let mut parser = CrsfParser::new();
+            let len = 1 + rng.below(200) as usize;
+            let chunk = rng.bytes(len);
+            let mut pos = 0usize;
+            let mut calls = 0usize;
+            while pos < chunk.len() {
+                let end = (pos + 1 + rng.below(32) as usize).min(chunk.len());
+                parser.push_bytes(&chunk[pos..end]);
+                pos = end;
+                while parser.next_frame().is_some() {
+                    calls += 1;
+                    // Every returned result consumes at least one buffered byte.
+                    assert!(calls <= 2 * chunk.len() + 8);
+                    assert!(parser.buffered() <= 128);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_map_json_survives_random_inputs() {
+        let mut rng = XorShift64::new(0x0BAD_5EED_1234_5678);
+        let alphabet = b"{}[]\",:0123456789-abtminvxABC \\n";
+        for _ in 0..2000 {
+            let mut s: heapless::String<200> = heapless::String::new();
+            for _ in 0..rng.below(160) {
+                let c = alphabet[rng.below(alphabet.len() as u32) as usize] as char;
+                let _ = s.push(c);
+            }
+            if let Ok(cfg) = parse_map_json(&s, &DEFAULT_CONFIG) {
+                let encoded = encode_config(&cfg, 7);
+                let (back, seq) = decode_config(&encoded).expect("parsed map must encode/decode");
+                assert_eq!(seq, 7);
+                assert_eq!(back, cfg);
+                for a in cfg.axes.iter() {
+                    assert!(a.ch < 16 && a.min < a.max && a.max <= 2047);
+                }
+                for b in cfg.buttons.iter() {
+                    assert!(b.ch < 16 && (900..=1900).contains(&b.th));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_map_json_structured_fuzz_accepts_valid_and_rejects_override() {
+        let mut rng = XorShift64::new(0xFEED_FACE_0DDB_A11F);
+        let mut accept = 0usize;
+        let mut reject = 0usize;
+        for round in 0..300u32 {
+            let mut json: heapless::String<1024> = heapless::String::new();
+            let _ = json.push('{');
+            for i in 0..6 {
+                let ch = rng.below(16);
+                let mn = rng.below(1800);
+                let mx = mn + 1 + rng.below(2047 - mn); // mn < mx <= 2047
+                let inv = rng.below(2);
+                let _ = write!(
+                    json,
+                    "\"a{i}\":{ch},\"min{i}\":{mn},\"max{i}\":{mx},\"inv{i}\":{inv},"
+                );
+            }
+            for i in 0..16 {
+                let ch = rng.below(16);
+                let th = 900 + rng.below(1001); // 900..=1900
+                let _ = write!(json, "\"b{i}\":{ch},\"t{i}\":{th},");
+            }
+            let _ = json.push_str("\"extra\":123");
+            // Even rounds override a0 with an out-of-range channel after a
+            // fully valid map; the later field must reject the whole map.
+            let bad = round % 2 == 0;
+            if bad {
+                let _ = json.push_str(",\"a0\":16");
+            }
+            let _ = json.push('}');
+
+            let res = parse_map_json(&json, &DEFAULT_CONFIG);
+            if bad {
+                assert!(res.is_err(), "round {round}: invalid override accepted");
+                reject += 1;
+            } else {
+                let cfg = res.unwrap_or_else(|_| panic!("round {round}: valid map rejected"));
+                for a in cfg.axes.iter() {
+                    assert!(a.ch < 16 && a.min < a.max && a.max <= 2047);
+                }
+                for b in cfg.buttons.iter() {
+                    assert!(b.ch < 16 && (900..=1900).contains(&b.th));
+                }
+                let enc = encode_config(&cfg, 99);
+                assert_eq!(decode_config(&enc), Some((cfg, 99)));
+                accept += 1;
+            }
+        }
+        assert_eq!((accept, reject), (150, 150));
+    }
+
+    #[test]
+    fn config_codec_rejects_random_slots_and_bit_flips() {
+        let mut rng = XorShift64::new(0x5EED_0F1A_2B3C_4D5E);
+        // Random 128-byte slots: never panic; erased flag is exact.
+        for _ in 0..500 {
+            let mut slot = [0xFFu8; CONFIG_SLOT_SIZE];
+            let junk = rng.bytes(CONFIG_SLOT_SIZE);
+            for (dst, src) in slot.iter_mut().zip(junk.iter()) {
+                *dst = *src;
+            }
+            let info = scan_config_slot(&slot);
+            assert_eq!(info.erased, slot.iter().all(|&b| b == 0xFF));
+            if let Some((cfg, seq)) = info.record {
+                let enc = encode_config(&cfg, seq);
+                assert_eq!(decode_config(&enc), Some((cfg, seq)));
+            }
+        }
+
+        // Flipping random bits of a valid record must never yield another
+        // config with a passing CRC (any accepted record would have to be
+        // self-consistent; with fixed seeds the expected count is zero).
+        let mut valid_cfg = DEFAULT_CONFIG;
+        valid_cfg.axes[2] = AxisCfg {
+            ch: 7,
+            min: 300,
+            max: 1500,
+            invert: true,
+        };
+        valid_cfg.buttons[4] = ButtonCfg { ch: 11, th: 1750 };
+        valid_cfg.deadband = 8;
+        valid_cfg.smoothing = true;
+        valid_cfg.cutoff_hz = 12.5;
+        let base = encode_config(&valid_cfg, 4242);
+        let mut accepted = 0usize;
+        for _ in 0..2000 {
+            let mut rec = base;
+            for _ in 0..1 + rng.below(4) {
+                let idx = rng.below(CONFIG_BYTES as u32) as usize;
+                rec[idx] ^= 1 << rng.below(8);
+            }
+            if let Some((cfg, seq)) = decode_config(&rec) {
+                accepted += 1;
+                let enc = encode_config(&cfg, seq);
+                assert_eq!(decode_config(&enc), Some((cfg, seq)));
+                assert_eq!((cfg, seq), (valid_cfg, 4242));
+            }
+        }
+        assert_eq!(accepted, 0, "a bit-flipped record passed validation");
+    }
+
+    #[test]
+    fn parse_passthrough_baud_survives_random_lines() {
+        let mut rng = XorShift64::new(0x00C0_FFEE_1357_9BDF);
+        for _ in 0..1000 {
+            let mut line: heapless::String<48> = heapless::String::new();
+            let _ = line.push_str("serialpassthrough ");
+            let toks = rng.below(4);
+            for t in 0..toks {
+                if t > 0 {
+                    let _ = line.push(' ');
+                }
+                if rng.below(3) == 0 {
+                    let v = rng.below(5_000_000);
+                    let _ = write!(line, "{v}");
+                } else {
+                    for _ in 0..1 + rng.below(6) {
+                        let c = b"0123456789xX+-. "[rng.below(15) as usize] as char;
+                        let _ = line.push(c);
+                    }
+                }
+            }
+            if let Ok(baud) = parse_passthrough_baud(&line) {
+                assert!(
+                    (1200..=4_000_000).contains(&baud),
+                    "line={line} baud={baud}"
+                );
+            }
+        }
     }
 }

@@ -53,8 +53,8 @@ use embassy_usb::class::hid::{
     Config as HidConfig, HidBootProtocol, HidSubclass, HidWriter, State as HidState,
 };
 use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
-use static_cell::StaticCell;
 use smart_leds::RGB8;
+use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
 bind_interrupts!(struct Irqs {
@@ -113,8 +113,7 @@ const REPORT_DESCRIPTOR: &[u8] = &[
 
 static CHANNELS: Mutex<CriticalSectionRawMutex, Cell<Channels>> =
     Mutex::new(Cell::new(Channels::new()));
-static CONFIG: Mutex<CriticalSectionRawMutex, Cell<Config>> =
-    Mutex::new(Cell::new(DEFAULT_CONFIG));
+static CONFIG: Mutex<CriticalSectionRawMutex, Cell<Config>> = Mutex::new(Cell::new(DEFAULT_CONFIG));
 static CONFIG_SEQ: AtomicU32 = AtomicU32::new(0);
 
 static HID_HZ: AtomicU32 = AtomicU32::new(0);
@@ -282,7 +281,10 @@ impl Chunk {
         let mut data = [0u8; 64];
         let len = bytes.len().min(data.len());
         data[..len].copy_from_slice(&bytes[..len]);
-        Self { len: len as u8, data }
+        Self {
+            len: len as u8,
+            data,
+        }
     }
 
     fn bytes(&self) -> &[u8] {
@@ -316,14 +318,9 @@ async fn run_passthrough(uart: &mut BufferedUart, baud: u32) -> ! {
 
     // Drop bytes still buffered from the CRSF stream before the switch.
     let mut drain = [0u8; 64];
-    loop {
-        match uart.read_ready() {
-            Ok(true) => {
-                if !matches!(uart.read(&mut drain).await, Ok(n) if n > 0) {
-                    break;
-                }
-            }
-            _ => break,
+    while let Ok(true) = uart.read_ready() {
+        if !matches!(uart.read(&mut drain).await, Ok(n) if n > 0) {
+            break;
         }
     }
 
@@ -439,7 +436,7 @@ async fn uart_task(mut uart: BufferedUart) -> ! {
                         snap.packets = snap.packets.wrapping_add(1);
                         cell.set(snap);
                     });
-                    if frames % 1000 == 0 {
+                    if frames.is_multiple_of(1000) {
                         info!("crsf: {} frames, ch0={}", frames, ch[0]);
                     }
                 }
@@ -621,7 +618,11 @@ async fn led_task(
             now_ms,
         );
         if last != Some(color) {
-            let px = [RGB8 { r: color.r, g: color.g, b: color.b }];
+            let px = [RGB8 {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+            }];
             ws2812.write(&px).await;
             last = Some(color);
         }
@@ -658,7 +659,7 @@ async fn reply_json(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, s: &st
 
 async fn reply_error(cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>, msg: &str) {
     let mut s: heapless::String<192> = heapless::String::new();
-    let _ = write!(s, "{{\"type\":\"error\",\"msg\":\"{}\"}}\n", msg);
+    let _ = writeln!(s, "{{\"type\":\"error\",\"msg\":\"{}\"}}", msg);
     reply(cdc, s.as_str()).await;
 }
 
@@ -738,7 +739,11 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
                 return Err("bad axis index");
             }
             let field = it.next().ok_or("missing axis field")?;
-            let value: i32 = it.next().ok_or("missing value")?.parse().map_err(|_| "bad value")?;
+            let value: i32 = it
+                .next()
+                .ok_or("missing value")?
+                .parse()
+                .map_err(|_| "bad value")?;
             match field {
                 "ch" => {
                     if !(0..16).contains(&value) {
@@ -771,7 +776,11 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
                 return Err("bad button index");
             }
             let field = it.next().ok_or("missing button field")?;
-            let value: i32 = it.next().ok_or("missing value")?.parse().map_err(|_| "bad value")?;
+            let value: i32 = it
+                .next()
+                .ok_or("missing value")?
+                .parse()
+                .map_err(|_| "bad value")?;
             match field {
                 "ch" => {
                     if !(0..16).contains(&value) {
@@ -948,7 +957,7 @@ async fn handle_line(
         "app ping" => reply(cdc, "{\"type\":\"pong\"}\n").await,
         "app get proto" => {
             let mut s: heapless::String<96> = heapless::String::new();
-            let _ = write!(s, "{{\"type\":\"proto\",\"version\":\"{}\"}}\n", PROTO);
+            let _ = writeln!(s, "{{\"type\":\"proto\",\"version\":\"{}\"}}", PROTO);
             reply(cdc, s.as_str()).await
         }
         "app get status" | "app get telemetry" | "status" => {
@@ -978,7 +987,7 @@ async fn handle_line(
                 Ok(new_seq) => {
                     CONFIG_SEQ.store(new_seq, Ordering::Relaxed);
                     let mut s: heapless::String<96> = heapless::String::new();
-                    let _ = write!(s, "{{\"type\":\"ok\",\"saved\":true,\"seq\":{}}}\n", new_seq);
+                    let _ = writeln!(s, "{{\"type\":\"ok\",\"saved\":true,\"seq\":{}}}", new_seq);
                     reply(cdc, s.as_str()).await
                 }
                 Err(_) => reply_error(cdc, "flash_write_failed").await,
@@ -994,7 +1003,11 @@ async fn handle_line(
             cortex_m::peripheral::SCB::sys_reset();
         }
         "dfu" | "bootloader" => {
-            reply(cdc, "{\"type\":\"ok\",\"msg\":\"rebooting_to_bootloader\"}\n").await;
+            reply(
+                cdc,
+                "{\"type\":\"ok\",\"msg\":\"rebooting_to_bootloader\"}\n",
+            )
+            .await;
             Timer::after_millis(50).await;
             embassy_rp::rom_data::reset_to_usb_boot(0, 0);
         }
@@ -1050,9 +1063,9 @@ async fn handle_line(
             sub.interval_ms = Some(interval);
             sub.next = Some(Instant::now());
             let mut s: heapless::String<96> = heapless::String::new();
-            let _ = write!(
+            let _ = writeln!(
                 s,
-                "{{\"type\":\"ack\",\"stream\":\"telemetry\",\"interval_ms\":{}}}\n",
+                "{{\"type\":\"ack\",\"stream\":\"telemetry\",\"interval_ms\":{}}}",
                 interval
             );
             reply(cdc, s.as_str()).await
@@ -1072,15 +1085,11 @@ async fn handle_line(
                 Ok(cfg) => {
                     apply_and_save(cdc, flash, cfg, "{\"type\":\"ack\",\"set\":\"map\"}\n").await
                 }
-                Err(()) => reply_error(cdc, "bad_map_json").await,
+                Err(_) => reply_error(cdc, "bad_map_json").await,
             }
         }
-        _ if line.starts_with("app set axis ") => {
-            handle_set_axis(cdc, flash, line).await
-        }
-        _ if line.starts_with("app set button ") => {
-            handle_set_button(cdc, flash, line).await
-        }
+        _ if line.starts_with("app set axis ") => handle_set_axis(cdc, flash, line).await,
+        _ if line.starts_with("app set button ") => handle_set_button(cdc, flash, line).await,
         // ---- fork-native setters: JSON ok + explicit `app save` ----
         _ if line.starts_with("app set ") => match apply_set(line) {
             Ok(()) => reply(cdc, "{\"type\":\"ok\"}\n").await,
@@ -1089,9 +1098,9 @@ async fn handle_line(
         "" => {}
         other => {
             let mut s: heapless::String<192> = heapless::String::new();
-            let _ = write!(
+            let _ = writeln!(
                 s,
-                "{{\"type\":\"error\",\"msg\":\"unknown\",\"cmd\":\"{}\"}}\n",
+                "{{\"type\":\"error\",\"msg\":\"unknown\",\"cmd\":\"{}\"}}",
                 other
             );
             reply(cdc, s.as_str()).await
@@ -1100,15 +1109,15 @@ async fn handle_line(
 }
 
 #[embassy_executor::task]
-async fn cli_task(
-    mut cdc: CdcAcmClass<'static, Driver<'static, USB>>,
-    mut flash: CfgFlash,
-) -> ! {
+async fn cli_task(mut cdc: CdcAcmClass<'static, Driver<'static, USB>>, mut flash: CfgFlash) -> ! {
     // Upstream's own 256-byte cap truncates companion-web `app set map`
     // payloads (~540 bytes); the fork buffer accepts the whole compact map.
     let mut line: heapless::String<1024> = heapless::String::new();
     let mut buf = [0u8; 64];
-    let mut sub = TelemetrySub { interval_ms: None, next: None };
+    let mut sub = TelemetrySub {
+        interval_ms: None,
+        next: None,
+    };
 
     loop {
         cdc.wait_connection().await;
@@ -1266,7 +1275,9 @@ async fn main(spawner: Spawner) {
     spawner.spawn(defmt::unwrap!(uart_task(uart)));
 
     // --- status LEDs: WS2812 on GP16 (upstream pin) + plain LED on GP25 ---
-    let Pio { mut common, sm0, .. } = Pio::new(p.PIO0, Irqs);
+    let Pio {
+        mut common, sm0, ..
+    } = Pio::new(p.PIO0, Irqs);
     let ws2812_program = PioWs2812Program::new(&mut common);
     let ws2812 = PioWs2812::new(&mut common, sm0, p.DMA_CH0, Irqs, p.PIN_16, &ws2812_program);
     let led = Output::new(p.PIN_25, Level::Low);

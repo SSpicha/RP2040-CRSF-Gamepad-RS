@@ -3,7 +3,9 @@
 ## Host unit tests (`crsf-core`)
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 42 tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 48 tests
+cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
 The `no_std` logic crate is tested on the host: CRSF framing/CRC and
@@ -14,6 +16,15 @@ sectors fill, sector reuse/erase, legacy v1 and single-record layout
 compatibility, torn/corrupt records), JSON status/config/map formatting,
 `link_quality_pct` formulas, `app set map` parsing, passthrough baud parsing
 and LED patterns.
+
+Six deterministic fuzz-style robustness tests (xorshift64 PRNG, no extra
+dependencies) cover: random CRSF byte streams and chunk boundaries with
+injected `RcChannelsPacked`/`LinkStatistics` frames (parser stays bounded,
+makes progress and decodes the injected frames in order), pure random garbage,
+random and structured `app set map` JSON (every accepted map must encode and
+decode cleanly; out-of-range overrides are rejected), random config-log slots
+and bit-flipped records (no flipped record ever passes CRC32 validation), and
+random `serialpassthrough` command lines.
 
 ## Companion web tests (`companion-web/`)
 
@@ -102,10 +113,15 @@ Scenarios:
 
 ### Latest verified results
 
-RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
-205,824 B, SHA256 `94545C07…`:
+The harness resets the device to saved factory defaults (`app reset` +
+`app save`) before the first check, so a user configuration or an interrupted
+earlier run cannot leak into the results; serial writes use a timeout so a
+stalled USB CDC endpoint fails fast instead of hanging the run.
 
-- **182/182** harness checks, **42/42** host unit tests, `hid_hz=1000–1001`,
+RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
+205,824 B, SHA256 `BEA18731…`:
+
+- **182/182** harness checks (≈40 s), **48/48** host unit tests, `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
   The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
   the newest report; a separate sender task awaits the host), so windows
@@ -164,12 +180,23 @@ report in [upstream-comparison.md](upstream-comparison.md): mapping/axes
 curves, with failsafe/passthrough/HID cadence/CLI/config differences
 documented in section 7.
 
-## CI
+## CI and releases
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+`.github/workflows/ci.yml` runs on every push and pull request (with Cargo and
+npm caches):
 
-- `host-tests` — `cargo test -p crsf-core --target x86_64-unknown-linux-gnu`
-  and `python3 tools/crsf_debug.py --selftest`;
-- `firmware` — `cargo build --release -p crsf-gamepad-rs` for
-  `thumbv6m-none-eabi`;
-- `companion-web` — `npm ci`, `npm test`, `npm run build` in `companion-web/`.
+- `host-tests` — `cargo fmt --all -- --check`,
+  `cargo clippy -p crsf-core --target x86_64-unknown-linux-gnu --all-targets -- -D warnings`,
+  `cargo test -p crsf-core --target x86_64-unknown-linux-gnu` and
+  `python3 tools/crsf_debug.py --selftest`;
+- `firmware` — `cargo clippy -p crsf-gamepad-rs --target thumbv6m-none-eabi -- -D warnings`
+  and `cargo build --release -p crsf-gamepad-rs` for `thumbv6m-none-eabi`;
+- `companion-web` — `npm ci`, `npm test`, `npm run build` and
+  `cmp dist/index.html companion-app.html` (the committed single-file build
+  must match the current sources).
+
+`.github/workflows/pages.yml` builds and deploys the companion app to GitHub
+Pages on pushes touching `companion-web/`. `.github/workflows/release.yml`
+runs on `v*` tags: it builds `firmware.uf2`, the single-file
+`companion-app.html`, writes `SHA256SUMS.txt` and publishes them as a GitHub
+Release (or uploads/replaces the assets if the release already exists).
