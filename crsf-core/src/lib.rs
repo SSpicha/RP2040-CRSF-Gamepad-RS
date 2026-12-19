@@ -21,6 +21,12 @@ pub const FAILSAFE_MS_MAX: u16 = 5000;
 pub const BUTTON_TH: u16 = 1500;
 /// Maximum configurable button hysteresis width, in raw CRSF counts.
 pub const BUTTON_HYSTERESIS_MAX: u16 = 500;
+/// Number of expo profiles (each with its own 6-axis expo array).
+pub const PROFILE_COUNT: usize = 2;
+/// `profile_ch` value meaning "manual profile selection" (no RC switch).
+pub const PROFILE_CH_OFF: u8 = 16;
+/// Maximum expo percentage (100 = pure cubic curve).
+pub const EXPO_MAX: u8 = 100;
 pub const PASSTHROUGH_DEFAULT_BAUD: u32 = 420_000;
 pub const SMOOTHING_DEFAULT_CUTOFF_HZ: f32 = 50.0;
 pub const CUTOFF_MIN_HZ: f32 = 0.1;
@@ -89,11 +95,17 @@ pub fn status_led_color(passthrough: bool, active: bool, smoothing: bool, now_ms
 pub const PROTO: &str = "0.2.0-fork";
 
 pub const CONFIG_MAGIC: u32 = 0x4352_5346; // "CRSF"
-pub const CONFIG_VERSION: u16 = 3;
+pub const CONFIG_VERSION: u16 = 4;
 /// magic(4) + version(2) + seq(4) + deadband(2) + axes(30) + buttons(48)
 /// + smoothing(1) + cutoff f32(4) + failsafe_ms u16(2)
-/// + button_hysteresis u16(2) + failsafe_hold u8(1) + crc32(4) = 104 bytes.
-pub const CONFIG_BYTES: usize = 104;
+/// + button_hysteresis u16(2) + failsafe_hold u8(1) + profile u8(1)
+/// + profile_ch u8(1) + profile_th u16(2) + expo 2x6 u8(12) + crc32(4)
+///   = 120 bytes.
+pub const CONFIG_BYTES: usize = 120;
+/// Size of a version-3 record (no expo/profile fields), accepted for
+/// migration with `profile = 0`, `profile_ch = 16` (manual),
+/// `profile_th = 1500`, `expo = [[0; 6]; 2]`.
+pub const CONFIG_V3_BYTES: usize = 104;
 /// Size of a version-2 record (no failsafe/hysteresis fields), accepted for
 /// migration with `failsafe_ms = 500`, `failsafe_hold = false`,
 /// `button_hysteresis = 0`.
@@ -130,6 +142,15 @@ pub struct Config {
     /// Button hysteresis half-band in raw counts (`0..=BUTTON_HYSTERESIS_MAX`).
     /// `0` keeps the upstream single-threshold behaviour (`raw > th`).
     pub button_hysteresis: u16,
+    /// Manual expo profile (0 or 1), used when `profile_ch == PROFILE_CH_OFF`.
+    pub profile: u8,
+    /// RC channel (0..15) selecting profile 1 when `raw > profile_th`, or
+    /// `PROFILE_CH_OFF` (16) for manual selection by `profile`.
+    pub profile_ch: u8,
+    /// Threshold for the profile switch channel (`0..=2047`).
+    pub profile_th: u16,
+    /// Expo percentage per profile and HID axis (`0..=100`; 0 = linear).
+    pub expo: [[u8; 6]; PROFILE_COUNT],
 }
 
 /// AETR default mapping, identical to the C++ `applyDefaultMapping()`.
@@ -249,6 +270,10 @@ pub const DEFAULT_CONFIG: Config = Config {
     failsafe_ms: FAILSAFE_MS as u16,
     failsafe_hold: false,
     button_hysteresis: 0,
+    profile: 0,
+    profile_ch: PROFILE_CH_OFF,
+    profile_th: BUTTON_TH,
+    expo: [[0; 6]; PROFILE_COUNT],
 };
 
 // ---------------------------------------------------------------------------
@@ -470,14 +495,72 @@ pub fn map_axis(raw: u16, cfg: &AxisCfg) -> i16 {
 /// Failsafe HID axes: sticks centered, throttle at minimum.
 pub const FAILSAFE_AXES: [i16; 6] = [0, 0, -32767, 0, 0, 0];
 
+/// Expo curve: `y = (1 - e)·x + e·x³` on the normalized axis `x = v / 32767`
+/// with `e = expo_pct / 100`. `0%` is bit-exact identity (returns `v`
+/// unchanged, so the default keeps upstream parity), `100%` is a pure cubic;
+/// the curve is odd (`apply_expo(-v) == -apply_expo(v)`), keeps full scale at
+/// ±32767 and softens values near the centre.
+pub fn apply_expo(v: i16, expo_pct: u8) -> i16 {
+    if expo_pct == 0 {
+        return v;
+    }
+    let e = expo_pct.min(EXPO_MAX) as f32 / 100.0;
+    let x = v as f32 / 32767.0;
+    let y = (1.0 - e) * x + e * x * x * x;
+    let scaled = y * 32767.0;
+    let rounded = if scaled >= 0.0 {
+        scaled + 0.5
+    } else {
+        scaled - 0.5
+    };
+    rounded.clamp(-32767.0, 32767.0) as i16
+}
+
+/// Expo profile currently in effect: when `profile_ch` is a channel (0..15),
+/// profile 1 is selected while that raw channel is above `profile_th` and
+/// profile 0 otherwise; with `PROFILE_CH_OFF` the manual `profile` is used.
+pub fn active_profile(ch: &Channels, cfg: &Config) -> u8 {
+    if cfg.profile_ch < 16 {
+        if ch.ch[(cfg.profile_ch as usize) & 0x0F] > cfg.profile_th {
+            1
+        } else {
+            0
+        }
+    } else if cfg.profile == 1 {
+        1
+    } else {
+        0
+    }
+}
+
 fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
+    let prof = active_profile(ch, cfg) as usize;
+    let expo = &cfg.expo[prof.min(PROFILE_COUNT - 1)];
     [
-        map_axis_cfg(ch.ch[cfg.axes[0].ch], &cfg.axes[0], cfg.deadband),
-        map_axis_cfg(ch.ch[cfg.axes[1].ch], &cfg.axes[1], cfg.deadband),
-        map_axis_cfg(ch.ch[cfg.axes[2].ch], &cfg.axes[2], cfg.deadband),
-        map_axis_cfg(ch.ch[cfg.axes[3].ch], &cfg.axes[3], cfg.deadband),
-        map_axis_cfg(ch.ch[cfg.axes[4].ch], &cfg.axes[4], cfg.deadband),
-        map_axis_cfg(ch.ch[cfg.axes[5].ch], &cfg.axes[5], cfg.deadband),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[0].ch], &cfg.axes[0], cfg.deadband),
+            expo[0],
+        ),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[1].ch], &cfg.axes[1], cfg.deadband),
+            expo[1],
+        ),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[2].ch], &cfg.axes[2], cfg.deadband),
+            expo[2],
+        ),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[3].ch], &cfg.axes[3], cfg.deadband),
+            expo[3],
+        ),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[4].ch], &cfg.axes[4], cfg.deadband),
+            expo[4],
+        ),
+        apply_expo(
+            map_axis_cfg(ch.ch[cfg.axes[5].ch], &cfg.axes[5], cfg.deadband),
+            expo[5],
+        ),
     ]
 }
 
@@ -708,10 +791,11 @@ pub fn status_json(
     metrics: &Metrics,
     cfg: &Config,
     include_channels: bool,
-) -> heapless::String<1280> {
-    let mut s: heapless::String<1280> = heapless::String::new();
+) -> heapless::String<1408> {
+    let mut s: heapless::String<1408> = heapless::String::new();
     let failsafe_ms = cfg.failsafe_ms as u64;
     let active = channels.is_active_with(failsafe_ms);
+    let profile_active = active_profile(channels, cfg);
     // Upstream reports FAILSAFE_MS + 1 while inactive (never 999999); the
     // fork reports its configured timeout + 1.
     let inactive_age = cfg.failsafe_ms as u32 + 1;
@@ -739,7 +823,7 @@ pub fn status_json(
     let tenths = cutoff_tenths(cfg.cutoff_hz);
     let _ = write!(
         s,
-        "{{\"type\":\"status\",\"proto\":\"{}\",\"uptime_ms\":{},\"mode\":\"{}\",\"link_active\":{},\"packets\":{},\"packet_rate_hz\":{},\"last_packet_age_ms\":{},\"link_quality_pct\":{},\"rf_stats_valid\":{},\"rf_lq_pct\":{},\"rf_uplink_rssi_dbm\":-{},\"rf_uplink_snr_db\":{},\"rf_stats_age_ms\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"deadband\":{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},\"loop0_hz\":{},\"loop1_hz\":{},\"process_avg_us\":{},\"process_p95_us\":{},\"process_max_us\":{},\"transport_overflow\":{},\"transport_max_buffered\":{},\"mem_free\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
+        "{{\"type\":\"status\",\"proto\":\"{}\",\"uptime_ms\":{},\"mode\":\"{}\",\"link_active\":{},\"packets\":{},\"packet_rate_hz\":{},\"last_packet_age_ms\":{},\"link_quality_pct\":{},\"rf_stats_valid\":{},\"rf_lq_pct\":{},\"rf_uplink_rssi_dbm\":-{},\"rf_uplink_snr_db\":{},\"rf_stats_age_ms\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"deadband\":{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},\"profile\":{},\"profile_ch\":{},\"profile_th\":{},\"profile_active\":{},\"loop0_hz\":{},\"loop1_hz\":{},\"process_avg_us\":{},\"process_p95_us\":{},\"process_max_us\":{},\"transport_overflow\":{},\"transport_max_buffered\":{},\"mem_free\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
         PROTO,
         metrics.uptime_ms,
         if metrics.passthrough { "passthrough" } else { "gamepad" },
@@ -760,6 +844,10 @@ pub fn status_json(
         cfg.failsafe_ms,
         cfg.failsafe_hold,
         cfg.button_hysteresis,
+        cfg.profile,
+        cfg.profile_ch,
+        cfg.profile_th,
+        profile_active,
         metrics.loop0_hz,
         metrics.loop1_hz,
         metrics.process_avg_us,
@@ -772,6 +860,8 @@ pub fn status_json(
         metrics.jitter_max_us,
         metrics.missed_ticks
     );
+    let _ = s.push(',');
+    push_expo_json(&mut s, cfg);
     if include_channels {
         let _ = s.push_str(",\"channels\":[");
         for (i, v) in channels.ch.iter().enumerate() {
@@ -786,7 +876,7 @@ pub fn status_json(
     s
 }
 
-fn push_axes_json(s: &mut heapless::String<1024>, cfg: &Config) {
+fn push_axes_json<const N: usize>(s: &mut heapless::String<N>, cfg: &Config) {
     let _ = s.push_str("\"axes\":[");
     for (i, a) in cfg.axes.iter().enumerate() {
         if i > 0 {
@@ -801,7 +891,7 @@ fn push_axes_json(s: &mut heapless::String<1024>, cfg: &Config) {
     let _ = s.push(']');
 }
 
-fn push_buttons_json(s: &mut heapless::String<1024>, cfg: &Config) {
+fn push_buttons_json<const N: usize>(s: &mut heapless::String<N>, cfg: &Config) {
     let _ = s.push_str("\"buttons\":[");
     for (i, b) in cfg.buttons.iter().enumerate() {
         if i > 0 {
@@ -822,11 +912,27 @@ pub fn map_json(cfg: &Config) -> heapless::String<1024> {
     s
 }
 
-pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
-    let mut s: heapless::String<1024> = heapless::String::new();
+fn push_expo_json<const N: usize>(s: &mut heapless::String<N>, cfg: &Config) {
+    for (p, arr) in cfg.expo.iter().enumerate() {
+        if p > 0 {
+            let _ = s.push(',');
+        }
+        let _ = write!(s, "\"expo{}\":[", p);
+        for (i, v) in arr.iter().enumerate() {
+            if i > 0 {
+                let _ = s.push(',');
+            }
+            let _ = write!(s, "{}", v);
+        }
+        let _ = s.push(']');
+    }
+}
+
+pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1280> {
+    let mut s: heapless::String<1280> = heapless::String::new();
     let _ = write!(
         s,
-        "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},",
+        "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},\"profile\":{},\"profile_ch\":{},\"profile_th\":{},",
         CONFIG_VERSION,
         seq,
         cfg.deadband,
@@ -835,11 +941,16 @@ pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
         cutoff_tenths(cfg.cutoff_hz) % 10,
         cfg.failsafe_ms,
         cfg.failsafe_hold,
-        cfg.button_hysteresis
+        cfg.button_hysteresis,
+        cfg.profile,
+        cfg.profile_ch,
+        cfg.profile_th
     );
     push_axes_json(&mut s, cfg);
     let _ = s.push(',');
     push_buttons_json(&mut s, cfg);
+    let _ = s.push(',');
+    push_expo_json(&mut s, cfg);
     let _ = s.push('}');
     s
 }
@@ -1096,17 +1207,27 @@ pub fn encode_config(cfg: &Config, seq: u32) -> [u8; CONFIG_BYTES] {
     out[p..p + 2].copy_from_slice(&cfg.failsafe_ms.to_le_bytes());
     out[p + 2..p + 4].copy_from_slice(&cfg.button_hysteresis.to_le_bytes());
     out[p + 4] = cfg.failsafe_hold as u8;
-    p += 5;
+    out[p + 5] = cfg.profile;
+    out[p + 6] = cfg.profile_ch;
+    out[p + 7..p + 9].copy_from_slice(&cfg.profile_th.to_le_bytes());
+    let mut q = p + 9;
+    for arr in &cfg.expo {
+        out[q..q + 6].copy_from_slice(arr);
+        q += 6;
+    }
+    p += 21;
     let crc = crc32(&out[..p]);
     out[p..p + 4].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
-/// Parse and validate a record (version 3, or version 2 / version 1 for
-/// migration). Version-1 records lack smoothing fields and decode with
-/// defaults (`smoothing = false`, `cutoff_hz = 50.0`); version-2 records also
-/// decode with defaults for the version-3 fields (`failsafe_ms = 500`,
-/// `failsafe_hold = false`, `button_hysteresis = 0`).
+/// Parse and validate a record (version 4, or version 3 / version 2 /
+/// version 1 for migration). Version-1 records lack smoothing fields and
+/// decode with defaults (`smoothing = false`, `cutoff_hz = 50.0`); version-2
+/// records decode with defaults for the version-3 fields (`failsafe_ms = 500`,
+/// `failsafe_hold = false`, `button_hysteresis = 0`); version-3 records decode
+/// with defaults for the version-4 expo/profile fields (`profile = 0`,
+/// `profile_ch = 16`, `profile_th = 1500`, `expo = [[0; 6]; 2]`).
 pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
     if data.len() < CONFIG_V1_BYTES {
         return None;
@@ -1116,7 +1237,8 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         return None;
     }
     let version = u16::from_le_bytes([data[4], data[5]]);
-    // 0 = v1 (no smoothing block), 1 = v2 (smoothing block), 2 = v3 (+ failsafe/hysteresis).
+    // 0 = v1, 1 = v2 (+ smoothing block), 2 = v3 (+ failsafe/hysteresis),
+    // 3 = v4 (+ expo profiles).
     let layout = match version {
         1 => 0u8,
         2 => {
@@ -1126,10 +1248,16 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
             1
         }
         3 => {
-            if data.len() < CONFIG_BYTES {
+            if data.len() < CONFIG_V3_BYTES {
                 return None;
             }
             2
+        }
+        4 => {
+            if data.len() < CONFIG_BYTES {
+                return None;
+            }
+            3
         }
         _ => return None,
     };
@@ -1196,6 +1324,29 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         cfg.button_hysteresis = hysteresis;
         cfg.failsafe_hold = hold != 0;
         p += 5;
+    }
+
+    if layout >= 3 {
+        let profile = data[p];
+        let profile_ch = data[p + 1];
+        let profile_th = u16::from_le_bytes([data[p + 2], data[p + 3]]);
+        if profile >= PROFILE_COUNT as u8 || profile_ch > PROFILE_CH_OFF || profile_th > 2047 {
+            return None;
+        }
+        cfg.profile = profile;
+        cfg.profile_ch = profile_ch;
+        cfg.profile_th = profile_th;
+        for (pi, arr) in cfg.expo.iter_mut().enumerate() {
+            let start = p + 4 + pi * 6;
+            for (ai, slot) in arr.iter_mut().enumerate() {
+                let e = data[start + ai];
+                if e > EXPO_MAX {
+                    return None;
+                }
+                *slot = e;
+            }
+        }
+        p += 4 + 12;
     }
 
     let expected = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
@@ -1504,42 +1655,64 @@ mod tests {
             "\"failsafe_ms\":500",
             "\"failsafe_hold\":false",
             "\"button_hysteresis\":0",
+            "\"profile\":0",
+            "\"profile_ch\":16",
+            "\"profile_th\":1500",
+            "\"profile_active\":0",
+            "\"expo0\":[0,0,0,0,0,0]",
+            "\"expo1\":[0,0,0,0,0,0]",
         ] {
             assert!(s.contains(key), "status missing {key}: {s}");
         }
         let s = status_json(&ch, &m, &DEFAULT_CONFIG, true);
         assert!(s.contains("\"channels\":[1000"));
         assert!(s.ends_with("]}"));
-        // The full reply with channels must not hit the 1024-byte buffer cap.
+        // The full reply with channels and worst-case values must fit the buffer.
         let mut full = Channels::new();
         full.ch = [2047; 16];
         full.last_age_ms = Some(1);
         full.packets = u32::MAX;
         let m2 = Metrics {
-            hid_hz: 1000,
-            jitter_max_us: 1200,
-            missed_ticks: 0,
+            hid_hz: u32::MAX,
+            jitter_max_us: u32::MAX,
+            missed_ticks: u32::MAX,
             uptime_ms: u32::MAX,
-            packet_rate_hz: 250,
+            packet_rate_hz: u32::MAX,
             rf: RfStats {
                 rssi: 120,
                 lq: 100,
                 snr: -120,
                 age_ms: Some(1999),
             },
-            loop0_hz: 1000,
-            loop1_hz: 1000,
-            process_avg_us: 1000,
-            process_p95_us: 1000,
-            process_max_us: 1000,
-            transport_overflow: 1000,
-            transport_max_buffered: 1000,
-            mem_free: 0,
+            loop0_hz: u32::MAX,
+            loop1_hz: u32::MAX,
+            process_avg_us: u32::MAX,
+            process_p95_us: u32::MAX,
+            process_max_us: u32::MAX,
+            transport_overflow: u32::MAX,
+            transport_max_buffered: u32::MAX,
+            mem_free: u32::MAX,
             ..Default::default()
         };
-        let s = status_json(&full, &m2, &cfg, true);
+        let mut worst = DEFAULT_CONFIG;
+        worst.smoothing = true;
+        worst.cutoff_hz = 1000.0;
+        worst.deadband = 1000;
+        worst.failsafe_ms = 5000;
+        worst.failsafe_hold = true;
+        worst.button_hysteresis = 500;
+        worst.profile = 1;
+        worst.profile_ch = 15;
+        worst.profile_th = 2047;
+        worst.expo = [[100; 6]; 2];
+        let s = status_json(&full, &m2, &worst, true);
         assert!(s.ends_with("]}"));
-        assert!(s.len() < s.capacity());
+        assert!(
+            s.len() < s.capacity(),
+            "status len {} >= {}",
+            s.len(),
+            s.capacity()
+        );
     }
 
     #[test]
@@ -1567,14 +1740,48 @@ mod tests {
         cfg.failsafe_ms = 750;
         cfg.failsafe_hold = true;
         cfg.button_hysteresis = 30;
+        cfg.profile = 1;
+        cfg.profile_ch = 7;
+        cfg.profile_th = 1650;
+        cfg.expo = [[10, 20, 30, 40, 50, 60], [0, 0, 0, 0, 0, 100]];
         let s = config_json(&cfg, 7);
-        assert!(s.starts_with("{\"type\":\"config\",\"version\":3"));
+        assert!(s.starts_with("{\"type\":\"config\",\"version\":4"));
         assert!(s.contains("\"seq\":7"));
         assert!(s.contains("\"smoothing\":true"));
         assert!(s.contains("\"cutoff_hz\":45.0"));
         assert!(s.contains("\"failsafe_ms\":750,\"failsafe_hold\":true,\"button_hysteresis\":30"));
+        assert!(s.contains("\"profile\":1,\"profile_ch\":7,\"profile_th\":1650"));
         assert!(s.contains("\"idx\":15"));
-        assert!(s.ends_with("}]}"));
+        assert!(s.contains("\"expo0\":[10,20,30,40,50,60],\"expo1\":[0,0,0,0,0,100]"));
+        assert!(s.ends_with("]}"));
+
+        // Worst-case values (every field at its widest) must still fit.
+        let mut worst = cfg;
+        for a in worst.axes.iter_mut() {
+            a.ch = 15;
+            a.min = 2047;
+            a.max = 2047;
+            a.invert = true;
+        }
+        for b in worst.buttons.iter_mut() {
+            b.ch = 15;
+            b.th = 2047;
+        }
+        worst.deadband = 1000;
+        worst.cutoff_hz = 1000.0;
+        worst.failsafe_ms = 5000;
+        worst.button_hysteresis = 500;
+        worst.profile_ch = 15;
+        worst.profile_th = 2047;
+        worst.expo = [[100; 6]; 2];
+        let s = config_json(&worst, u32::MAX);
+        assert!(s.ends_with("]}"));
+        assert!(
+            s.len() < s.capacity(),
+            "config len {} >= {}",
+            s.len(),
+            s.capacity()
+        );
     }
 
     #[test]
@@ -1619,9 +1826,13 @@ mod tests {
         cfg.failsafe_ms = 1500;
         cfg.failsafe_hold = true;
         cfg.button_hysteresis = 25;
+        cfg.profile = 1;
+        cfg.profile_ch = 6;
+        cfg.profile_th = 1600;
+        cfg.expo = [[0, 10, 20, 0, 0, 100], [5, 0, 0, 35, 0, 0]];
         let bytes = encode_config(&cfg, 1234);
         assert_eq!(bytes.len(), CONFIG_BYTES);
-        assert_eq!(&bytes[4..6], &3u16.to_le_bytes());
+        assert_eq!(&bytes[4..6], &4u16.to_le_bytes());
         let (back, seq) = decode_config(&bytes).expect("decode");
         assert_eq!(seq, 1234);
         assert_eq!(back, cfg);
@@ -1632,11 +1843,11 @@ mod tests {
         let mut cfg = DEFAULT_CONFIG;
         cfg.axes[0].max = 1500;
         cfg.deadband = 10;
-        let v3 = encode_config(&cfg, 77);
+        let v4 = encode_config(&cfg, 77);
         // Version-1 layout: identical header/axes/buttons (first 90 bytes),
         // version=1 and CRC over the first 90 bytes.
         let mut v1 = [0u8; CONFIG_V1_BYTES];
-        v1[..90].copy_from_slice(&v3[..90]);
+        v1[..90].copy_from_slice(&v4[..90]);
         v1[4..6].copy_from_slice(&1u16.to_le_bytes());
         let crc = crc32(&v1[..90]);
         v1[90..94].copy_from_slice(&crc.to_le_bytes());
@@ -1649,6 +1860,10 @@ mod tests {
         assert_eq!(back.failsafe_ms, 500);
         assert!(!back.failsafe_hold);
         assert_eq!(back.button_hysteresis, 0);
+        assert_eq!(back.profile, 0);
+        assert_eq!(back.profile_ch, PROFILE_CH_OFF);
+        assert_eq!(back.profile_th, 1500);
+        assert_eq!(back.expo, [[0; 6]; 2]);
     }
 
     #[test]
@@ -1658,11 +1873,11 @@ mod tests {
         cfg.deadband = 7;
         cfg.smoothing = true;
         cfg.cutoff_hz = 42.0;
-        let v3 = encode_config(&cfg, 88);
+        let v4 = encode_config(&cfg, 88);
         // Version-2 layout: header/axes/buttons + smoothing + cutoff (95 bytes)
-        // + CRC over those 95 bytes (99 bytes total), no v3 fields.
+        // + CRC over those 95 bytes (99 bytes total), no v3/v4 fields.
         let mut v2 = [0u8; CONFIG_V2_BYTES];
-        v2[..95].copy_from_slice(&v3[..95]);
+        v2[..95].copy_from_slice(&v4[..95]);
         v2[4..6].copy_from_slice(&2u16.to_le_bytes());
         let crc = crc32(&v2[..95]);
         v2[95..99].copy_from_slice(&crc.to_le_bytes());
@@ -1675,6 +1890,37 @@ mod tests {
         assert_eq!(back.failsafe_ms, 500);
         assert!(!back.failsafe_hold);
         assert_eq!(back.button_hysteresis, 0);
+        assert_eq!(back.profile, 0);
+        assert_eq!(back.profile_ch, PROFILE_CH_OFF);
+        assert_eq!(back.profile_th, 1500);
+        assert_eq!(back.expo, [[0; 6]; 2]);
+    }
+
+    #[test]
+    fn config_v3_migrates_with_expo_profile_defaults() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.axes[2].max = 1700;
+        cfg.failsafe_ms = 1500;
+        cfg.failsafe_hold = true;
+        cfg.button_hysteresis = 25;
+        let v4 = encode_config(&cfg, 99);
+        // Version-3 layout: header/axes/buttons + smoothing + cutoff + failsafe
+        // fields (100 bytes) + CRC over those 100 bytes (104 bytes total).
+        let mut v3 = [0u8; CONFIG_V3_BYTES];
+        v3[..100].copy_from_slice(&v4[..100]);
+        v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let crc = crc32(&v3[..100]);
+        v3[100..104].copy_from_slice(&crc.to_le_bytes());
+        let (back, seq) = decode_config(&v3).expect("v3 must migrate");
+        assert_eq!(seq, 99);
+        assert_eq!(back.axes[2].max, 1700);
+        assert_eq!(back.failsafe_ms, 1500);
+        assert!(back.failsafe_hold);
+        assert_eq!(back.button_hysteresis, 25);
+        assert_eq!(back.profile, 0);
+        assert_eq!(back.profile_ch, PROFILE_CH_OFF);
+        assert_eq!(back.profile_th, 1500);
+        assert_eq!(back.expo, [[0; 6]; 2]);
     }
 
     #[test]
@@ -1700,8 +1946,8 @@ mod tests {
     #[test]
     fn config_rejects_invalid_v3_fields_even_with_valid_crc() {
         let fix_crc = |mut b: [u8; CONFIG_BYTES]| {
-            let crc = crc32(&b[..100]);
-            b[100..104].copy_from_slice(&crc.to_le_bytes());
+            let crc = crc32(&b[..116]);
+            b[116..120].copy_from_slice(&crc.to_le_bytes());
             b
         };
         let base = encode_config(&DEFAULT_CONFIG, 5);
@@ -1746,9 +1992,128 @@ mod tests {
         let mut bad = base;
         bad[99] = 2;
         assert!(decode_config(&fix_crc(bad)).is_none());
-        // A v3 record truncated to the old 99-byte size must fail.
+        // profile at [100] must be 0 or 1; profile_ch at [101] 0..=16
+        let mut bad = base;
+        bad[100] = 2;
+        assert!(decode_config(&fix_crc(bad)).is_none());
+        for ch in [PROFILE_CH_OFF + 1, 255] {
+            let mut bad = base;
+            bad[101] = ch;
+            assert!(decode_config(&fix_crc(bad)).is_none());
+        }
+        for ch in [0u8, 15, PROFILE_CH_OFF] {
+            let mut good = base;
+            good[101] = ch;
+            let (cfg, _) = decode_config(&fix_crc(good)).expect("in-range profile_ch");
+            assert_eq!(cfg.profile_ch, ch);
+        }
+        // profile_th at [102..104] must be within 0..=2047
+        for th in [2048u16, u16::MAX] {
+            let mut bad = base;
+            bad[102..104].copy_from_slice(&th.to_le_bytes());
+            assert!(decode_config(&fix_crc(bad)).is_none());
+        }
+        // expo bytes at [104..116] must be 0..=100
+        for off in 104..116usize {
+            let mut bad = base;
+            bad[off] = 101;
+            assert!(
+                decode_config(&fix_crc(bad)).is_none(),
+                "expo byte {off} = 101 accepted"
+            );
+        }
+        // A v4 record truncated to the old 104-byte size must fail.
         let full = encode_config(&DEFAULT_CONFIG, 1);
-        assert!(decode_config(&full[..CONFIG_V2_BYTES]).is_none());
+        assert!(decode_config(&full[..CONFIG_V3_BYTES]).is_none());
+    }
+
+    #[test]
+    fn expo_curve_is_linear_at_zero_and_cubic_at_full_scale() {
+        for v in [
+            -32767i16, -20000, -16383, -4096, -159, -1, 0, 1, 159, 4096, 16383, 20000, 32767,
+        ] {
+            assert_eq!(apply_expo(v, 0), v, "expo 0 must be the exact identity");
+            // Odd curve: sign symmetry around centre.
+            assert_eq!(
+                apply_expo(-v, 75) as i32,
+                -(apply_expo(v, 75) as i32),
+                "expo must be odd at v={v}"
+            );
+            assert_eq!(
+                apply_expo(v, 255),
+                apply_expo(v, 100),
+                "values clamp to 100%"
+            );
+        }
+        // Endpoints stay at full scale; centre stays at zero.
+        assert_eq!(apply_expo(32767, 100), 32767);
+        assert_eq!(apply_expo(-32767, 100), -32767);
+        assert_eq!(apply_expo(0, 100), 0);
+        // 100% is a pure cubic: ~0.5 -> 0.125 of full scale (4096).
+        assert!((apply_expo(16383, 100) as i32 - 4096).abs() <= 1);
+        // 50% is a blend: 0.5 * 0.5 + 0.5 * 0.125 = 0.3125 -> 10240.
+        assert!((apply_expo(16383, 50) as i32 - 10240).abs() <= 1);
+        // Positive expo softens the centre and is monotonic.
+        let mut prev = -32768i32;
+        for raw in (-32767..=32767i32).step_by(257) {
+            let v = raw.clamp(-32767, 32767) as i16;
+            let y = apply_expo(v, 60) as i32;
+            assert!(y >= prev, "expo curve must be monotonic at {v}");
+            prev = y;
+            assert!(y.abs() <= 32767);
+        }
+        for v in [159i16, 4096, 16383] {
+            assert!(apply_expo(v, 60) < v, "expo must soften {v}");
+        }
+        assert_eq!(apply_expo(-16383, 100), -apply_expo(16383, 100));
+    }
+
+    #[test]
+    fn profile_selection_manual_and_channel_switch() {
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1401; // mapped to axis X = 16383 (~50%): linear 16383, cubic ~4096
+        raw[6] = 1000;
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.expo[0][0] = 0;
+        cfg.expo[1][0] = 100;
+        // Manual mode (profile_ch == PROFILE_CH_OFF).
+        assert_eq!(cfg.profile_ch, PROFILE_CH_OFF);
+        assert_eq!(active_profile(&active(raw), &cfg), 0);
+        cfg.profile = 1;
+        assert_eq!(active_profile(&active(raw), &cfg), 1);
+        let linear_x = apply_expo(16383, 0);
+        let cubic_x = apply_expo(16383, 100);
+        assert_eq!(axes_of(build_report_cfg(&active(raw), &cfg))[0], cubic_x);
+        cfg.profile = 0;
+        assert_eq!(axes_of(build_report_cfg(&active(raw), &cfg))[0], linear_x);
+
+        // Channel switch: CH7 (index 6) > profile_th selects profile 1;
+        // the manual `profile` value is ignored while a switch channel is set.
+        cfg.profile_ch = 6;
+        cfg.profile_th = 1500;
+        cfg.profile = 1;
+        raw[6] = 1500;
+        let ch = active(raw);
+        assert_eq!(active_profile(&ch, &cfg), 0, "at threshold -> profile 0");
+        assert_eq!(axes_of(build_report_cfg(&ch, &cfg))[0], linear_x);
+        raw[6] = 1501;
+        let ch = active(raw);
+        assert_eq!(active_profile(&ch, &cfg), 1, "above threshold -> profile 1");
+        assert_eq!(axes_of(build_report_cfg(&ch, &cfg))[0], cubic_x);
+        // Stateful path follows the active profile too (smoothing off -> instant).
+        let mut sm = Smoother::new();
+        let r = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(r)[0], cubic_x);
+        // Status reports the profile settings and the active profile.
+        let s = status_json(&ch, &Metrics::default(), &cfg, false);
+        assert!(
+            s.contains("\"profile\":1,\"profile_ch\":6,\"profile_th\":1500,\"profile_active\":1"),
+            "{s}"
+        );
+        assert!(
+            s.contains("\"expo0\":[0,0,0,0,0,0],\"expo1\":[100,0,0,0,0,0]"),
+            "{s}"
+        );
     }
 
     #[test]

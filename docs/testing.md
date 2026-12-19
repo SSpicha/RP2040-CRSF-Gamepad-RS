@@ -3,7 +3,7 @@
 ## Host unit tests (`crsf-core`)
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 53 tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 56 tests
 cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -12,13 +12,16 @@ The `no_std` logic crate is tested on the host: CRSF framing/CRC and
 `LinkStatistics` decoding, axis mapping/deadband/invert, HID report building
 and buttons, failsafe (configurable timeout, safe vs hold-last output, state
 reset/recovery), PT1 smoothing, button hysteresis (band hold/release, h = 0
-single threshold, state reset on safe failsafe), config codec v1/v2/v3
-round-trip and validation (including v2→v3 migration with failsafe/hysteresis
-defaults), the append-only config log (appends without erasing until both
-sectors fill, sector reuse/erase, legacy v1 and single-record layout
-compatibility, torn/corrupt records), JSON status/config/map formatting,
-`link_quality_pct` formulas, `app set map` parsing, passthrough baud parsing
-and LED patterns.
+single threshold, state reset on safe failsafe), expo curve (0% bit-exact
+identity, 100% cubic, odd symmetry, monotonicity, clamping) and profile
+selection (manual profile vs channel switch above threshold, report output,
+status JSON), config codec v1/v2/v3/v4 round-trip and validation (including
+v2→v3 migration with failsafe/hysteresis defaults and v3→v4 migration with
+expo/profile defaults), the append-only config log (appends without erasing
+until both sectors fill, sector reuse/erase, legacy v1 and single-record
+layout compatibility, torn/corrupt records), JSON status/config/map
+formatting, `link_quality_pct` formulas, `app set map` parsing, passthrough
+baud parsing and LED patterns.
 
 Six deterministic fuzz-style robustness tests (xorshift64 PRNG, no extra
 dependencies) cover: random CRSF byte streams and chunk boundaries with
@@ -34,7 +37,7 @@ random `serialpassthrough` command lines.
 ```powershell
 cd companion-web
 npm ci
-npm test              # 22 Node tests (node --test, TypeScript type stripping)
+npm test              # 23 Node tests (node --test, TypeScript type stripping)
 npm run build         # tsc -b + vite build -> dist/index.html (single file)
 ```
 
@@ -44,7 +47,9 @@ npm run build         # tsc -b + vite build -> dist/index.html (single file)
   fork-only drafts ignored for upstream firmware), cutoff/uptime formatting,
   tone helpers, demo frames, axis presets (AETR/TAER), calibration
   capture/apply rules, map JSON export/import round-trip and rejections,
-  telemetry history capping and sparkline geometry.
+  telemetry history capping and sparkline geometry, expo profile validation
+  (profile 0–1, switch channel off/0–15, threshold 0–2047, expo 0–100 per
+  profile/axis) and the demo profile fields.
 - `tests/serialService.test.ts` — newline-delimited JSON parsing, split
   chunks, `# ` prompt stripping, plain text lines, parse errors,
   `sendAndWait` matching/timeout/disconnect, `onClosed`, stale watchdog.
@@ -59,7 +64,10 @@ The Gamepad API panel shows an explanatory placeholder when no controller is
 present; with the Pico connected it lists the Windows gamepad and its live
 axes/buttons once the controller sends input. The fork settings controls
 (failsafe timeout, failsafe hold toggle, button hysteresis) render in demo
-mode with the demo status values 500 ms / unchecked / 0 counts.
+mode with the demo status values 500 ms / unchecked / 0 counts, and the expo
+profile block shows 6 axis rows × 2 profile inputs with manual/switch
+selection controls and the active profile label; editing Profile 2 X updated
+only that input (0 → 50).
 
 ## Hardware simulator harness (`tools/crsf_debug.py`)
 
@@ -77,7 +85,7 @@ for passthrough scenarios also adapter RX ← GP0. Do not drive GP1 from the
 adapter and a real receiver at the same time.
 
 ```powershell
-python tools\crsf_debug.py --sim COMx      # full hardware run (210 checks)
+python tools\crsf_debug.py --sim COMx      # full hardware run (240 checks)
 python tools\crsf_debug.py --selftest      # encoder checks only, no hardware
 ```
 
@@ -94,7 +102,8 @@ Scenarios:
 8. Garbage/noise prefix before valid frames: parser resyncs.
 9. Stream rates 50 Hz and 250 Hz.
 10. CLI sanity + HID rate after the whole run.
-11. Config: setters (incl. failsafe 750 ms, failsafe hold on, hysteresis 25),
+11. Config: setters (incl. failsafe 750 ms, failsafe hold on, hysteresis 25,
+    profile 1, profile_ch 7, profile_th 1650, expo `0 2 30` / `1 5 100`),
     live HID remap (clamp+invert, button move), JSON validation errors,
     `app save`, `app reboot`, persistence of all fields across reboot,
     `app reset` + save defaults + HID default mapping.
@@ -102,9 +111,10 @@ Scenarios:
     raw bytes both directions at 420000, failsafe HID at 1 kHz, idle watchdog
     reboot at ~5 s, gamepad restore; `serialpassthrough 0 115200` exact bytes
     at 115200; CDC close → reboot → CRSF/HID restored.
-13. PT1 smoothing: default config/status fields (off, 50 Hz, version 3,
-    failsafe 500 ms/hold off/hysteresis 0), invalid smoothing/cutoff
-    rejection, legacy `set smoothing on` / `set cutoff 5`
+13. PT1 smoothing: default config/status fields (off, 50 Hz, version 4,
+    failsafe 500 ms/hold off/hysteresis 0, profile 0/ch 16/th 1500, expo all
+    0), invalid smoothing/cutoff rejection, legacy `set smoothing on` /
+    `set cutoff 5`
     text replies, step response (many intermediate HID values, monotonic,
     settles at full scale, both directions), `app save` + `app reboot`
     persistence, live disable → instant step, `app reset` defaults.
@@ -136,7 +146,17 @@ Scenarios:
     restores the safe report; hysteresis 25 keeps 1505 released, presses at
     1526 (buttons 0+10), stays pressed at 1505, releases at 1474, stays
     released at 1502 from the released state; hysteresis 0 presses at 1501.
-    Cleanup `app reset` + `app save` leaves factory defaults saved.
+18. Expo profiles: default config v4 and status fields; rejection of invalid
+    `profile` (2), `profile_ch` (17, maybe), `profile_th` (2048, −1) and
+    `expo` (profile 2, axis 6, percent 101/−5, missing value); `app set expo`
+    edits only the addressed profile/axis; manual Profile 1 keeps exact linear
+    parity (raw 1401 → X=16383), manual Profile 2 with X expo 100% gives the
+    cubic X=4096 (= expected 4096) while other axes stay linear; channel
+    switch on CH7 > 1500 selects Profile 1 at raw 1500 (X=16383) and
+    Profile 2 at raw 1501 (X=4096), `profile_ch off` returns to the manual
+    profile; profile/expo settings persist across `app save` + `app reboot`
+    (manual profile 2 active, X=4096, Z expo 60 gives Z=9010 vs expected
+    9011). Cleanup `app reset` + `app save` leaves factory defaults saved.
 
 ### Latest verified results
 
@@ -146,10 +166,10 @@ earlier run cannot leak into the results; serial writes use a timeout so a
 stalled USB CDC endpoint fails fast instead of hanging the run.
 
 RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
-209,408 B, SHA256 `652DFBB2…`:
+215,040 B, SHA256 `079D434E…`:
 
-- **210/210** harness checks (two consecutive runs), **53/53** host unit
-  tests, 22/22 companion Node tests, `hid_hz=1000–1001`,
+- **240/240** harness checks (two consecutive runs), **56/56** host unit
+  tests, 23/23 companion Node tests, `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
   The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
   the newest report; a separate sender task awaits the host), so windows
@@ -168,6 +188,14 @@ RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
   same sector with no erase (31 consecutive appends); save 218 triggered the
   predicted sector reuse + erase (~25 ms stall), and the full harness then
   passed with wraps, `app save` persistence and `app reboot` checks.
+- Expo profiles on hardware (section 18): manual Profile 1 (0% expo) kept the
+  linear parity raw 1401 → X=16383; Profile 2 with X expo 100% produced
+  X=4096 (expected ~4096) while other axes stayed linear; the CH7 switch
+  selected Profile 1 at raw 1500 (X=16383) and Profile 2 at raw 1501
+  (X=4096); `profile_ch off` returned to the manual profile; profile/expo
+  settings (`profile 1`, `profile_ch off`, `profile_th 1600`, expo
+  `0 1 25` / `1 2 60`) survived `app save` + `app reboot`, after which
+  Profile 2 still produced X=4096 and Z expo 60 gave Z=9010 (expected ~9011).
 - Failsafe/hysteresis on hardware (section 17): `app set failsafe 1500` kept
   the link active with X=Z=32767 through ~750 ms of silence and reported
   failsafe at age 1501 ms with safe axes after ~1.7 s; `app set
@@ -182,19 +210,24 @@ RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
   step (`0 → 3813 → 13400 → 19405 → … → 32766`), monotonic in both directions,
   persists across `app save`/`app reboot`, and disabling it makes the next
   step instant.
-- v1→v2 flash migration was verified on an earlier build (v1 record seq 8
-  decoded as version 2, `smoothing=false`, `cutoff_hz=50.0`, axes/buttons
-  preserved). v2→v3 migration was verified when flashing this build over the
-  previous firmware's saved record: version-2 `seq 316` decoded as version 3
-  with `seq 316` and `deadband 4`, smoothing off, `failsafe_ms=500`,
-  `failsafe_hold=false`, `button_hysteresis=0`, and the status JSON reported
-  the new fields immediately.
+- Flash migrations on hardware: v1→v2 was verified on an earlier build (v1
+  record seq 8 decoded as version 2, `smoothing=false`, `cutoff_hz=50.0`,
+  axes/buttons preserved). v2→v3 was verified when flashing the config-v3
+  build over the previous firmware's saved record: version-2 `seq 316`
+  decoded as version 3 with `seq 316` and `deadband 4`, smoothing off,
+  `failsafe_ms=500`, `failsafe_hold=false`, `button_hysteresis=0`, and the
+  status JSON reported the new fields immediately. v3→v4 was verified when
+  flashing this build: version-3 `seq 336` decoded as version 4 with
+  `seq 336`, `deadband 4`, smoothing off, failsafe/hysteresis preserved
+  (`500`, `false`, `0`) and `profile 0`, `profile_ch 16`, `profile_th 1500`,
+  `expo0`/`expo1` all zeros in both config and status JSON.
 - Passthrough at 420000 and 115200 baud: 65/65 raw bytes exact at 420000,
   60/60 and 62/62 at 115200; idle watchdog reboot at 5.05 s; CDC-close exit at
   0.94 s.
 - CLI compatibility: status reports all 24 upstream keys + fork extras
   (`packets`, `hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`,
-  `failsafe_ms`, `failsafe_hold`, `button_hysteresis` = 31 keys);
+  `failsafe_ms`, `failsafe_hold`, `button_hysteresis`, `profile`,
+  `profile_ch`, `profile_th`, `profile_active`, `expo0`, `expo1` = 37 keys);
   injected `LinkStatistics` frames appear as `rf_lq_pct=90`,
   `rf_uplink_rssi_dbm=-72`, `rf_uplink_snr_db=-6` and feed
   `link_quality_pct` (falls back to rate/age and expires after 2 s); telemetry

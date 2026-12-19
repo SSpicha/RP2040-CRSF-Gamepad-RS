@@ -1011,3 +1011,82 @@ pre {
   color: #9af0be;
   font-weight: 700;
 }
+
+/* ---------- expo profiles ---------- */
+
+.expoBlock {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.expoHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+}
+
+.expoHead .subhead {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: #8fa6cc;
+}
+
+.expoHead .hint {
+  margin: 0;
+}
+
+.expoTopRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  margin-top: 10px;
+}
+
+.expoTopRow .fieldRow input {
+  width: 92px;
+  text-align: center;
+}
+
+.expoGrid {
+  margin-top: 10px;
+  max-width: 520px;
+}
+
+.expoHeader,
+.expoRow {
+  display: grid;
+  grid-template-columns: 120px 140px 140px;
+  gap: 8px 10px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.expoHeader {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.expoRow input {
+  width: 100%;
+  text-align: center;
+}
+
+.applyRow .hint {
+  margin: 0;
+}
+
+@media (max-width: 720px) {
+  .expoHeader,
+  .expoRow {
+    grid-template-columns: 92px 1fr 1fr;
+  }
+}

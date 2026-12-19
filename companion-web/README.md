@@ -20,8 +20,9 @@ demo mode (`?demo=1`) simulates a device without hardware.
   quality, RF LQ/RSSI/SNR, packet rate, ages, loop/process metrics, transport
   counters, free memory) plus the fork extras (`packets`, `hid_hz`,
   `hid_jitter_max_us`, `hid_missed_ticks`, `failsafe_ms`, `failsafe_hold`,
-  `button_hysteresis`), with `link_quality_pct` and RF-stat freshness formulas
-  matching the firmware.
+  `button_hysteresis`, `profile`, `profile_ch`, `profile_th`,
+  `profile_active`, `expo0`, `expo1`), with `link_quality_pct` and RF-stat
+  freshness formulas matching the firmware.
 - **Telemetry history**: sparklines for link quality, RF LQ, RSSI and HID
   jitter (last 90 telemetry samples) with current/min/max values.
 - **Live preview**: gamepad schematic driven by the mapped channels (left
@@ -40,6 +41,15 @@ demo mode (`?demo=1`) simulates a device without hardware.
     axes `[0,0,-32767,0,0,0]` / buttons released) and button hysteresis 0–500
     counts (`app set hysteresis`, default 0 = single threshold `raw > th`;
     with `h` a button presses above `th+h` and releases at/below `th-h`);
+  - expo profiles: two profiles with per-axis expo 0–100% for X/Y/Z/RX/RY/RZ
+    (curve `y = (1 − e)·x + e·x³` after deadband; 0% = linear, 100% = pure
+    cubic). Profile 2 is selected while a chosen RC switch channel is above
+    the threshold (`app set profile_ch <0-15|off>`, `app set profile_th
+    <0-2047>`), otherwise the manual profile (`app set profile`) is used;
+    `app set expo <profile> <axis> <0-100>` edits each cell and the card shows
+    the firmware's active profile (`profile_active`);
+  - `Apply settings` sends smoothing/cutoff, deadband, failsafe, hysteresis
+    and all expo-profile setters, then `app save` (one flash record);
   - `Save to flash` (`app save`), `Factory reset` (`app reset` + `app save`),
     `Reboot device` (`reboot`) and `Bootloader (DFU)` (`dfu`).
   - On upstream `1.0` firmware the app uses the legacy `set smoothing on|off`
@@ -95,13 +105,13 @@ Requirements: Node.js 20.19+ (tested with 24), npm.
 cd companion-web
 npm ci                 # install dependencies
 npm run dev            # dev server on http://127.0.0.1:5173
-npm test               # node --test: protocol + serial service tests (22)
+npm test               # node --test: protocol + serial service tests (23)
 npm run build          # tsc + vite build -> dist/index.html (single file)
 npm run preview        # serve the production build locally
 ```
 
 `npm run build` inlines JavaScript and CSS into one self-contained
-`dist/index.html` (`vite-plugin-singlefile`), ~201 kB (64 kB gzip).
+`dist/index.html` (`vite-plugin-singlefile`), ~207 kB (65 kB gzip).
 A copy of the latest build is kept at `companion-app.html` for opening
 directly. The README screenshot (`../docs/images/companion-web.png`) is a
 headless Chromium capture of `dist/index.html?demo=1` at 1440 px width.
@@ -110,7 +120,7 @@ Structure:
 
 ```
 src/
-  App.tsx              connection, protocol actions, calibration/history state, layout
+  App.tsx              connection, protocol actions, calibration/history/settings drafts, layout
   serialService.ts     Web Serial line reader, prompt stripping, sendAndWait
   protocol.ts          defaults, validation, presets, calibration math, map file
                        import/export, history + sparkline geometry, demo frame
@@ -152,8 +162,8 @@ Firefox and Safari do not implement Web Serial; demo mode still works there.
 Based on the `companion-web` app from
 [SSpicha/RP2040-CRSF-to-USB-Gamepad](https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad),
 updated for the Rust fork: fork status fields, smoothing/cutoff/deadband,
-failsafe and button-hysteresis controls, device actions, client-side
-validation, ack/error handling, Web Serial service tests, corrected axis
-order/labels, demo mode via `?demo=1`, calibration wizard, axis presets, map
-JSON import/export, telemetry history sparklines, Gamepad API HID test and a
-Vite 8 / single-file build.
+failsafe, button-hysteresis and expo-profile controls, device actions,
+client-side validation, ack/error handling, Web Serial service tests,
+corrected axis order/labels, demo mode via `?demo=1`, calibration wizard, axis
+presets, map JSON import/export, telemetry history sparklines, Gamepad API HID
+test and a Vite 8 / single-file build.

@@ -26,6 +26,14 @@ export const DEFAULT_FAILSAFE_MS = 500;
 export const HYSTERESIS_MIN = 0;
 export const HYSTERESIS_MAX = 500;
 export const DEFAULT_HYSTERESIS = 0;
+/** Fork: expo profiles (two profiles, each with per-axis expo 0–100%). */
+export const PROFILE_COUNT = 2;
+/** `profile_ch` value meaning manual profile selection (no RC switch). */
+export const PROFILE_CH_OFF = 16;
+export const EXPO_MIN = 0;
+export const EXPO_MAX = 100;
+export const PROFILE_TH_MIN = 0;
+export const PROFILE_TH_MAX = 2047;
 export const TELEMETRY_MIN_MS = 50;
 export const TELEMETRY_MAX_MS = 2000;
 
@@ -197,6 +205,61 @@ export function validateSettings(
   return { cutoff, deadband, failsafeMs, hysteresis, errors };
 }
 
+export interface ExpoSettingsDraft {
+  /** Manual profile "0" | "1" (used while the switch channel is off). */
+  profile: string;
+  /** "off" (manual) or channel index "0".."15" as a string. */
+  profileCh: string;
+  /** Raw threshold "0".."2047": channel above it selects profile 2. */
+  profileTh: string;
+  /** `[PROFILE_COUNT][AXIS_COUNT]` expo percentages as input strings. */
+  expo: string[][];
+}
+
+export interface ExpoSettingsValidation {
+  profile: number;
+  /** 0..15, or PROFILE_CH_OFF (16) for manual selection. */
+  profileCh: number;
+  profileTh: number;
+  expo: number[][];
+  errors: string[];
+}
+
+/**
+ * Validate the expo-profile drafts for the fork-native setters:
+ * `app set profile 0|1`, `app set profile_ch off|0..15`,
+ * `app set profile_th 0..2047` and `app set expo <profile> <axis> <0..100>`.
+ */
+export function validateExpoSettings(draft: ExpoSettingsDraft): ExpoSettingsValidation {
+  const errors: string[] = [];
+  const profile = Number(draft.profile);
+  if (!Number.isInteger(profile) || profile < 0 || profile >= PROFILE_COUNT) {
+    errors.push(`Manual profile must be an integer 0–${PROFILE_COUNT - 1}`);
+  }
+  let profileCh = PROFILE_CH_OFF;
+  if (draft.profileCh !== "off" && draft.profileCh !== "") {
+    profileCh = Number(draft.profileCh);
+    if (!Number.isInteger(profileCh) || profileCh < 0 || profileCh > 15) {
+      errors.push("Profile switch channel must be 0–15 or off");
+      profileCh = PROFILE_CH_OFF;
+    }
+  }
+  const profileTh = Number(draft.profileTh);
+  if (!Number.isInteger(profileTh) || profileTh < PROFILE_TH_MIN || profileTh > PROFILE_TH_MAX) {
+    errors.push(`Profile switch threshold must be an integer ${PROFILE_TH_MIN}–${PROFILE_TH_MAX}`);
+  }
+  const expo = Array.from({ length: PROFILE_COUNT }, (_, p) =>
+    Array.from({ length: AXIS_COUNT }, (_, a) => {
+      const value = Number(draft.expo[p]?.[a] ?? "0");
+      if (!Number.isInteger(value) || value < EXPO_MIN || value > EXPO_MAX) {
+        errors.push(`Profile ${p + 1} ${AXIS_NAMES[a]}: expo must be an integer ${EXPO_MIN}–${EXPO_MAX}%`);
+      }
+      return value;
+    }),
+  );
+  return { profile, profileCh, profileTh, expo, errors };
+}
+
 export function formatCutoff(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "50.0";
   return (Math.round(value * 10) / 10).toFixed(1);
@@ -276,6 +339,12 @@ export function demoFrame(elapsedMs: number, tick: number): DemoFrame {
     failsafe_ms: DEFAULT_FAILSAFE_MS,
     failsafe_hold: false,
     button_hysteresis: DEFAULT_HYSTERESIS,
+    profile: 0,
+    profile_ch: PROFILE_CH_OFF,
+    profile_th: 1500,
+    profile_active: 0,
+    expo0: [0, 0, 0, 0, 0, 0],
+    expo1: [0, 0, 0, 0, 0, 0],
     loop0_hz: 1000,
     loop1_hz: 250 + Math.round(Math.sin(t / 2300) * 18),
     process_avg_us: 22 + Math.round(Math.sin(t / 1500) * 6),

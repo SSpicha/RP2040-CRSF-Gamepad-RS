@@ -13,6 +13,8 @@ import {
   DEFAULT_BUTTONS,
   HISTORY_LENGTH,
   MAPPING_PRESETS,
+  PROFILE_CH_OFF,
+  PROFILE_COUNT,
   applyAxisPreset,
   applyCalibrationToAxes,
   buildMapPayload,
@@ -33,6 +35,7 @@ import {
   qualityTone,
   serializeMapFile,
   sparklinePoints,
+  validateExpoSettings,
   validateSettings,
   type HistoryPoint,
 } from "../src/protocol.ts";
@@ -503,4 +506,85 @@ test("history keeps the newest samples and sparkline geometry inverts values", (
   const flat = sparklinePoints([7, 7, 7]).split(" ");
   assert.equal(flat.length, 3);
   assert.ok(flat.every((p) => p.endsWith(",18.0")));
+});
+
+test("expo profile validation accepts the firmware ranges and rejects bad drafts", () => {
+  const zeros = () =>
+    Array.from({ length: PROFILE_COUNT }, () => Array.from({ length: AXIS_COUNT }, () => "0"));
+  const ok = validateExpoSettings({
+    profile: "1",
+    profileCh: "6",
+    profileTh: "1500",
+    expo: [
+      ["0", "10", "20", "30", "40", "50"],
+      ["100", "0", "50", "0", "25", "0"],
+    ],
+  });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.profile, 1);
+  assert.equal(ok.profileCh, 6);
+  assert.equal(ok.profileTh, 1500);
+  assert.deepEqual(ok.expo, [
+    [0, 10, 20, 30, 40, 50],
+    [100, 0, 50, 0, 25, 0],
+  ]);
+  const manual = validateExpoSettings({
+    profile: "0",
+    profileCh: "off",
+    profileTh: "0",
+    expo: zeros(),
+  });
+  assert.deepEqual(manual.errors, []);
+  assert.equal(manual.profileCh, PROFILE_CH_OFF);
+  // Boundaries: CH16 (index 15) is a valid switch channel, threshold 0..2047.
+  const edge = validateExpoSettings({
+    profile: "0",
+    profileCh: "15",
+    profileTh: "2047",
+    expo: zeros(),
+  });
+  assert.deepEqual(edge.errors, []);
+  assert.equal(edge.profileCh, 15);
+
+  for (const [patch, re] of [
+    [{ profile: "2" }, /Manual profile/],
+    [{ profile: "-1" }, /Manual profile/],
+    [{ profile: "0.5" }, /Manual profile/],
+    [{ profile: "abc" }, /Manual profile/],
+    [{ profileCh: "16" }, /switch channel/],
+    [{ profileCh: "abc" }, /switch channel/],
+    [{ profileTh: "2048" }, /threshold/],
+    [{ profileTh: "-1" }, /threshold/],
+    [{ profileTh: "1500.5" }, /threshold/],
+  ] as const) {
+    const res = validateExpoSettings({
+      profile: "0",
+      profileCh: "off",
+      profileTh: "1500",
+      expo: zeros(),
+      ...patch,
+    });
+    assert.ok(
+      res.errors.some((e) => re.test(e)),
+      `${JSON.stringify(patch)} accepted: ${res.errors.join("; ")}`,
+    );
+  }
+  for (const bad of ["-1", "101", "50.5", "abc"]) {
+    const expo = zeros();
+    expo[1][3] = bad;
+    const res = validateExpoSettings({ profile: "0", profileCh: "off", profileTh: "1500", expo });
+    assert.ok(
+      res.errors.some((e) => /Profile 2 RX: expo must be an integer 0–100%/.test(e)),
+      `${bad}: ${res.errors.join("; ")}`,
+    );
+  }
+
+  // Demo status carries the fork profile defaults so the controls sync.
+  const demo = demoFrame(500, 10).status;
+  assert.equal(demo.profile, 0);
+  assert.equal(demo.profile_ch, PROFILE_CH_OFF);
+  assert.equal(demo.profile_th, 1500);
+  assert.equal(demo.profile_active, 0);
+  assert.deepEqual(demo.expo0, [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(demo.expo1, [0, 0, 0, 0, 0, 0]);
 });

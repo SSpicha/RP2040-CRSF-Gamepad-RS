@@ -23,21 +23,23 @@ It is not a new upstream version — see [NOTICE.md](NOTICE.md).
   the newest report and a separate sender task awaits the host, so a slow host
   poll does not delay the timer. `hid_hz`, `hid_jitter_max_us` and
   `hid_missed_ticks` report the actual cadence.
-- **Log-structured flash config**: saves append a 104-byte v3 record to one of
+- **Log-structured flash config**: saves append a 120-byte v4 record to one of
   two 32-slot sectors — one page program (~8–11 ms HID tick) instead of an
   erase-every-save (~20 ms), with a sector erase only once per 32 saves. A
   torn newest record falls back to the previous one, upstream-format
-  mutations roll RAM back if the flash write fails, and v1/v2/single-record
+  mutations roll RAM back if the flash write fails, and v1/v2/v3/single-record
   layouts migrate automatically.
-- **Configurable failsafe and button hysteresis**: timeout 100–5000 ms
-  (default 500), optional hold-last-output failsafe, button hysteresis 0–500
-  counts (default 0 = upstream single threshold) — through the CLI and the
-  web companion.
+- **Configurable failsafe, button hysteresis and expo profiles**: timeout
+  100–5000 ms (default 500), optional hold-last-output failsafe, button
+  hysteresis 0–500 counts (default 0 = upstream single threshold), and two
+  expo profiles (0–100% per axis, `y = (1−e)·x + e·x³`, 0% = exact linear
+  default, manual profile or RC channel switch with threshold) — through the
+  CLI and the web companion.
 - **Web companion**: hosted on GitHub Pages (offline `?demo=1` demo), Web
   Serial mapping editor with calibration wizard, AETR/TAER presets, map JSON
-  export/import, telemetry sparklines, Gamepad API HID test, settings and raw
-  CLI console; the single-file build is checked by CI (`cmp dist/index.html
-  companion-app.html`) and 22 Node tests.
+  export/import, telemetry sparklines, Gamepad API HID test, settings with
+  expo profiles and raw CLI console; the single-file build is checked by CI
+  (`cmp dist/index.html companion-app.html`) and 23 Node tests.
 - **Upstream-CLI compatible where it matters**: telemetry subscription, `app
   set map`, upstream `app set axis/button/defaults`, `exit`, `get ...` keep
   upstream reply shapes and auto-save semantics; measured differences are in
@@ -71,13 +73,19 @@ reboots into the bootloader without BOOTSEL.
   channel + threshold and optional hysteresis 0–500 counts (`app set
   hysteresis <n>`; presses above `th+h`, releases at/below `th-h`, default 0
   keeps the single threshold `raw > th`).
+- **Expo profiles**: two profiles with per-axis expo 0–100% applied after
+  deadband (`y = (1−e)·x + e·x³`; 0% = bit-exact linear default, 100% = pure
+  cubic); Profile 2 is selected manually (`app set profile 1`) or by an RC
+  channel above a threshold (`app set profile_ch <0-15|off>`,
+  `app set profile_th <raw>`), edited with `app set expo <profile> <axis>
+  <0-100>`.
 - **PT1 axis smoothing**: cutoff 0.1–1000 Hz (default off, 50 Hz), applied to
   6 axes at the HID rate; filter state resets on failsafe unless failsafe hold
   is enabled.
-- **Flash config v3**: 104-byte CRC32 records in a two-sector append-only log
+- **Flash config v4**: 120-byte CRC32 records in a two-sector append-only log
   (32 slots per 4 KiB sector; a save programs the next erased slot and erases
-  the old sector only once per 32 saves, verify-after-write; legacy v1/v2 and
-  single-record layouts migrate automatically).
+  the old sector only once per 32 saves, verify-after-write; legacy
+  v1/v2/v3 and single-record layouts migrate automatically).
 - **Status LEDs**: WS2812 on GP16 (GRB, brightness 40) — orange 150 ms blink =
   passthrough, red 500 ms blink = failsafe, green = active link, cyan = active
   link with smoothing; plus the GP25 link LED.
@@ -89,8 +97,8 @@ reboots into the bootloader without BOOTSEL.
   [docs/cli.md](docs/cli.md).
 - **Web companion** (`companion-web/`): single-file Web Serial app with
   calibration wizard, AETR/TAER presets, map JSON import/export, telemetry
-  history charts, Gamepad API HID test, filters/failsafe settings, live
-  telemetry, device actions and a raw CLI console; see
+  history charts, Gamepad API HID test, filters/failsafe and expo-profile
+  settings, live telemetry, device actions and a raw CLI console; see
   [companion-web/README.md](companion-web/README.md).
 
 ## Wiring
@@ -130,15 +138,16 @@ locally, or run the dev server (Web Serial needs `https://` or `localhost`).
 Besides live telemetry, gamepad preview and the mapping editor, the app has a
 calibration wizard (capture raw stick extremes), AETR/TAER axis presets,
 mapping JSON export/import, telemetry history sparklines, a Mode 2 / Mode 1
-preview toggle and a HID output test via the browser Gamepad API. The app is
-one static HTML file; the Pages workflow deploys `companion-web/dist` on every
+preview toggle, an expo-profile editor (two profiles, manual or channel-switch
+selection) and a HID output test via the browser Gamepad API. The app is one
+static HTML file; the Pages workflow deploys `companion-web/dist` on every
 change under `companion-web/`.
 
 ```powershell
 cd companion-web
 npm ci                # Node 20.19+ (tested on Node 24)
 npm run dev           # http://127.0.0.1:5173
-npm test              # 22 Node tests
+npm test              # 23 Node tests
 npm run build         # -> dist/index.html (single file)
 ```
 
@@ -158,15 +167,18 @@ record layout are documented in [docs/cli.md](docs/cli.md).
 
 ## Status & limitations
 
-- Not implemented: profiles, expo/rates, button modes, XInput / VID-PID spoofing.
+- Not implemented: rate multipliers (expo only, no output-rate scaling), button
+  modes, XInput / VID-PID spoofing. The HID device stays `1209:0001`; XInput
+  would need a Windows-only Xbox 360 descriptor hack and would break the
+  generic HID gamepad identity, the Gamepad API test and the harness.
 - Not verified yet: ELRS Configurator end-to-end with a real receiver, and
   `serialpassthrough` against real Betaflight/ELRS tools.
 - Intentional differences from upstream C++: HID keeps streaming failsafe
   reports during failsafe/passthrough, smoothing state resets on failsafe
-  (unless failsafe hold is enabled), configurable failsafe timeout/hold and
-  button hysteresis (defaults match upstream), USB VID:PID `1209:0001`,
-  protocol string `0.2.0-fork`, legacy `status` returns JSON. Hardware
-  comparison: [docs/upstream-comparison.md](docs/upstream-comparison.md).
+  (unless failsafe hold is enabled), configurable failsafe timeout/hold,
+  button hysteresis and expo profiles (defaults match upstream), USB VID:PID
+  `1209:0001`, protocol string `0.2.0-fork`, legacy `status` returns JSON.
+  Hardware comparison: [docs/upstream-comparison.md](docs/upstream-comparison.md).
 
 ## Build & test
 
@@ -175,19 +187,20 @@ Prerequisites: Rust stable with the `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 ```powershell
 cargo fmt --all -- --check
 cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 53 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 56 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 python tools\crsf_debug.py --selftest                     # encoder self-test, no hardware
 ```
 
-Hardware harness (Pico + USB-UART adapter on COM12, wiring above):
+Hardware harness (Pico + USB-UART adapter on COM12 as the CRSF simulator; see
+[docs/testing.md](docs/testing.md)):
 
 ```powershell
-python tools\crsf_debug.py --sim COMx      # 210 checks, Pico CDC auto-detected
+python tools\crsf_debug.py --sim COMx      # 240 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 210/210 harness checks, 53/53 host unit tests, 22/22
+Latest verified state: 240/240 harness checks, 56/56 host unit tests, 23/23
 companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
 valid, HID 1000 Hz, 0 missed ticks). Pushing a `v*` tag runs the release
 workflow, which rebuilds `firmware.uf2` and `companion-app.html`, writes

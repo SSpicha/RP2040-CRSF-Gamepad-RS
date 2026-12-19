@@ -112,6 +112,17 @@ def expected_report(chs, active=True):
     return (axes, btn)
 
 
+def expected_expo(value, expo_pct):
+    """Mirror of crsf-core::apply_expo (0% = identity, 100% = pure cubic)."""
+    if expo_pct == 0:
+        return value
+    e = min(expo_pct, 100) / 100.0
+    x = value / 32767.0
+    y = (1.0 - e) * x + e * x * x * x
+    scaled = y * 32767.0
+    return int(scaled + 0.5) if scaled >= 0 else int(scaled - 0.5)
+
+
 # ---------------------------------------------------------------------------
 # Pico HID reader (Windows, hid.dll + kernel32)
 # ---------------------------------------------------------------------------
@@ -650,7 +661,9 @@ def run_tests(sim_port, pico_port, selftest_only=False):
 
     for c in ("app set axis 0 max 1500", "app set axis 0 invert 1", "app set deadband 10",
               "app set button 0 ch 9", "app set button 0 th 1600",
-              "app set failsafe 750", "app set failsafe_hold 1", "app set hysteresis 25"):
+              "app set failsafe 750", "app set failsafe_hold 1", "app set hysteresis 25",
+              "app set profile 1", "app set profile_ch 7", "app set profile_th 1650",
+              "app set expo 0 2 30", "app set expo 1 5 100"):
         rep = pico.json(c)
         r.check(f"setter accepted: {c}", rep.get("type") == "ok", str(rep))
     cfg1 = pico.json("app get config")
@@ -660,7 +673,11 @@ def run_tests(sim_port, pico_port, selftest_only=False):
             a0.get("max") == 1500 and a0.get("invert") is True and cfg1.get("deadband") == 10
             and b0.get("ch") == 9 and b0.get("th") == 1600
             and cfg1.get("failsafe_ms") == 750 and cfg1.get("failsafe_hold") is True
-            and cfg1.get("button_hysteresis") == 25, str(cfg1))
+            and cfg1.get("button_hysteresis") == 25
+            and cfg1.get("profile") == 1 and cfg1.get("profile_ch") == 7
+            and cfg1.get("profile_th") == 1650
+            and cfg1.get("expo0") == [0, 0, 30, 0, 0, 0]
+            and cfg1.get("expo1") == [0, 0, 0, 0, 0, 100], str(cfg1))
     r.check("map json reflects setters", pico.json("app get map").get("axes", [{}])[0].get("max") == 1500)
 
     bad = pico.json("app set axis 0 min 1600")  # min >= max 1500
@@ -696,7 +713,11 @@ def run_tests(sim_port, pico_port, selftest_only=False):
             a0.get("max") == 1500 and a0.get("invert") is True and cfg2.get("deadband") == 10
             and b0.get("ch") == 9 and b0.get("th") == 1600
             and cfg2.get("failsafe_ms") == 750 and cfg2.get("failsafe_hold") is True
-            and cfg2.get("button_hysteresis") == 25, f"{a0}, {b0}, db={cfg2.get('deadband')}")
+            and cfg2.get("button_hysteresis") == 25 and cfg2.get("profile") == 1
+            and cfg2.get("profile_ch") == 7 and cfg2.get("profile_th") == 1650
+            and cfg2.get("expo0") == [0, 0, 30, 0, 0, 0]
+            and cfg2.get("expo1") == [0, 0, 0, 0, 0, 100],
+            f"{a0}, {b0}, db={cfg2.get('deadband')}")
     r.check("seq persisted across reboot", cfg2.get("seq") == saved.get("seq"),
             f"{cfg2.get('seq')} vs {saved.get('seq')}")
 
@@ -717,8 +738,11 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     r.check("reset restores defaults in RAM",
             a0.get("max") == 1811 and a0.get("invert") is False and cfg3.get("deadband") == 4
             and b0.get("ch") == 6 and b0.get("th") == 1500
-            and cfg3.get("version") == 3 and cfg3.get("failsafe_ms") == 500
-            and cfg3.get("failsafe_hold") is False and cfg3.get("button_hysteresis") == 0, str(a0))
+            and cfg3.get("version") == 4 and cfg3.get("failsafe_ms") == 500
+            and cfg3.get("failsafe_hold") is False and cfg3.get("button_hysteresis") == 0
+            and cfg3.get("profile") == 0 and cfg3.get("profile_ch") == 16
+            and cfg3.get("profile_th") == 1500 and cfg3.get("expo0") == [0] * 6
+            and cfg3.get("expo1") == [0] * 6, str(a0))
 
     sim.set_channel(0, 1811); settle(220)
     axes, btn = hid.decode()
@@ -854,12 +878,18 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     r.check("status reports defaults (smoothing off, 50 Hz, deadband 4, failsafe 500 ms)",
             st.get("smoothing") is False and st.get("cutoff_hz") == 50.0
             and st.get("deadband") == 4 and st.get("failsafe_ms") == 500
-            and st.get("failsafe_hold") is False and st.get("button_hysteresis") == 0, str(st))
+            and st.get("failsafe_hold") is False and st.get("button_hysteresis") == 0
+            and st.get("profile") == 0 and st.get("profile_ch") == 16
+            and st.get("profile_th") == 1500 and st.get("profile_active") == 0
+            and st.get("expo0") == [0] * 6 and st.get("expo1") == [0] * 6, str(st))
     cfg = pico.json("app get config")
-    r.check("config reports smoothing defaults (off, 50.0) and v3 fields",
+    r.check("config reports smoothing defaults (off, 50.0) and v4 fields",
             cfg.get("smoothing") is False and cfg.get("cutoff_hz") == 50.0
-            and cfg.get("version") == 3 and cfg.get("failsafe_ms") == 500
-            and cfg.get("failsafe_hold") is False and cfg.get("button_hysteresis") == 0,
+            and cfg.get("version") == 4 and cfg.get("failsafe_ms") == 500
+            and cfg.get("failsafe_hold") is False and cfg.get("button_hysteresis") == 0
+            and cfg.get("profile") == 0 and cfg.get("profile_ch") == 16
+            and cfg.get("profile_th") == 1500 and cfg.get("expo0") == [0] * 6
+            and cfg.get("expo1") == [0] * 6,
             f"v={cfg.get('version')} s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
     seq_before = cfg.get("seq", 0)
 
@@ -1396,6 +1426,125 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     _, btn = hid.decode()
     r.check("hysteresis 0: 1501 presses (upstream single threshold)", (btn & 0x401) == 0x401, f"{btn:#x}")
     neutral(); settle(150)
+
+    # ---------------------------------------------------------------- 18
+    print("\n== 18. expo profiles: defaults, expo curve, manual/channel selection, persistence ==")
+    pico.json("app reset")  # RAM factory defaults for this section
+    sim.set_mode("good"); neutral(); settle(150)
+    cfg = pico.json("app get config")
+    st = pico.json("app get status")
+    r.check("default config v4 profile/expo fields",
+            cfg.get("version") == 4 and cfg.get("profile") == 0 and cfg.get("profile_ch") == 16
+            and cfg.get("profile_th") == 1500 and cfg.get("expo0") == [0] * 6
+            and cfg.get("expo1") == [0] * 6,
+            f"v={cfg.get('version')} profile={cfg.get('profile')} ch={cfg.get('profile_ch')} "
+            f"th={cfg.get('profile_th')} expo0={cfg.get('expo0')} expo1={cfg.get('expo1')}")
+    r.check("status reports profile defaults and active profile",
+            st.get("profile") == 0 and st.get("profile_ch") == 16 and st.get("profile_th") == 1500
+            and st.get("profile_active") == 0 and st.get("expo0") == [0] * 6
+            and st.get("expo1") == [0] * 6,
+            f"p={st.get('profile')} ch={st.get('profile_ch')} th={st.get('profile_th')} "
+            f"act={st.get('profile_active')}")
+
+    for cmd in ("app set profile 2", "app set profile_ch 17", "app set profile_ch maybe",
+                "app set profile_th 2048", "app set profile_th -1",
+                "app set expo 2 0 50", "app set expo 0 6 50", "app set expo 0 0 101",
+                "app set expo 0 0 -5", "app set expo 0 0"):
+        bad = pico.json(cmd)
+        r.check(f"invalid '{cmd}' rejected", bad.get("type") == "error", str(bad))
+
+    # Profile 1 (index 0) linear, Profile 2 (index 1) 100% cubic expo on X.
+    rep1 = pico.json("app set expo 0 0 0")
+    rep2 = pico.json("app set expo 1 0 100")
+    cfg = pico.json("app get config")
+    r.check("app set expo edits the addressed profile/axis",
+            rep1 == {"type": "ok"} and rep2 == {"type": "ok"}
+            and cfg.get("expo0") == [0] * 6 and cfg.get("expo1") == [100, 0, 0, 0, 0, 0],
+            f"expo0={cfg.get('expo0')} expo1={cfg.get('expo1')}")
+
+    cubic_exp = expected_expo(16383, 100)
+    sim.set_channel(0, 1401)  # raw 1401 -> linear X = 16383 (~50%)
+    settle(200)
+    axes, _ = hid.decode()
+    r.check("profile 1 (manual): 0% expo keeps exact linear parity (X=16383)",
+            axes[0] == 16383, str(axes))
+    rep = pico.json("app set profile 1"); settle(200)
+    axes, _ = hid.decode()
+    st = pico.json("app get status")
+    r.check("manual profile 2 selected (profile_active=1)",
+            rep == {"type": "ok"} and st.get("profile_active") == 1 and st.get("profile") == 1,
+            f"rep={rep} active={st.get('profile_active')} profile={st.get('profile')}")
+    r.check("profile 2 X expo 100%: cubic softens ~16383 toward ~4096",
+            abs(axes[0] - cubic_exp) <= 2 and 0 < axes[0] < 16383,
+            f"X={axes[0]} expected~{cubic_exp}")
+    r.check("expo only affects the configured axis (other axes stay linear)",
+            axes[2] == 0 and axes[1] == 0, str(axes))
+
+    # Channel switch: CH7 (index 6) above threshold selects Profile 2.
+    rep_a = pico.json("app set profile_ch 6")
+    rep_b = pico.json("app set profile_th 1500")
+    st = pico.json("app get status")
+    r.check("profile switch configured on CH7 > 1500",
+            rep_a == {"type": "ok"} and rep_b == {"type": "ok"}
+            and st.get("profile_ch") == 6 and st.get("profile_th") == 1500,
+            f"rep={rep_a}/{rep_b} ch={st.get('profile_ch')} th={st.get('profile_th')}")
+    sim.set_channel(6, 1500); settle(200)
+    st = pico.json("app get status")
+    axes, _ = hid.decode()
+    r.check("switch at threshold -> profile 1 linear (X=16383)",
+            st.get("profile_active") == 0 and axes[0] == 16383,
+            f"active={st.get('profile_active')} X={axes[0]}")
+    sim.set_channel(6, 1501); settle(200)
+    st = pico.json("app get status")
+    axes, _ = hid.decode()
+    r.check("switch above threshold -> profile 2 cubic (X~4096)",
+            st.get("profile_active") == 1 and abs(axes[0] - cubic_exp) <= 2,
+            f"active={st.get('profile_active')} X={axes[0]}")
+    # Turning the switch channel off returns to the manual profile.
+    sim.set_channel(6, 992); settle(150)
+    rep = pico.json("app set profile_ch off"); settle(200)
+    st = pico.json("app get status")
+    axes, _ = hid.decode()
+    r.check("profile_ch off -> manual profile (profile 2) active again",
+            rep == {"type": "ok"} and st.get("profile_ch") == 16
+            and st.get("profile_active") == 1 and abs(axes[0] - cubic_exp) <= 2,
+            f"rep={rep} ch={st.get('profile_ch')} active={st.get('profile_active')} X={axes[0]}")
+
+    # Persistence across reboot: manual profile 2, threshold 1600,
+    # profile 1 Y=25, profile 2 Z=60.
+    for c in ("app set profile 1", "app set profile_th 1600",
+              "app set expo 0 1 25", "app set expo 1 2 60"):
+        pico.json(c)
+    saved = pico.json("app save")
+    r.check("profile/expo settings saved", saved.get("saved") is True, str(saved))
+    print("-- rebooting Pico to verify profile/expo persistence (app reboot) --")
+    pico.cmd("app reboot")
+    pico.close(); hid.close()
+    time.sleep(0.6)
+    pico = wait_pico_ready()
+    hid = wait_hid()
+    sim.set_mode("good"); neutral(); settle(500)
+    cfg = pico.json("app get config")
+    st = pico.json("app get status")
+    r.check("profile/expo persisted across reboot",
+            cfg.get("profile") == 1 and cfg.get("profile_ch") == 16
+            and cfg.get("profile_th") == 1600
+            and cfg.get("expo0") == [0, 25, 0, 0, 0, 0]
+            and cfg.get("expo1") == [100, 0, 60, 0, 0, 0]
+            and st.get("profile_active") == 1,
+            f"profile={cfg.get('profile')} ch={cfg.get('profile_ch')} th={cfg.get('profile_th')} "
+            f"expo0={cfg.get('expo0')} expo1={cfg.get('expo1')} active={st.get('profile_active')}")
+    sim.set_channel(0, 1401); settle(200)
+    axes, _ = hid.decode()
+    r.check("after reboot: manual profile 2 cubic expo still applied (X~4096)",
+            abs(axes[0] - cubic_exp) <= 2, str(axes))
+    sim.set_channel(2, 1401); settle(200)
+    axes, _ = hid.decode()
+    exp_z = expected_expo(16383, 60)
+    r.check("after reboot: profile 2 Z expo 60 softens throttle (0 < Z < 16383)",
+            0 < axes[2] < 16383 and abs(axes[2] - exp_z) <= 2,
+            f"Z={axes[2]} expected~{exp_z}")
+    neutral(); settle(120)
 
     # Leave the device with saved factory defaults for the next run.
     rst = pico.json("app reset")

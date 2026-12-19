@@ -19,11 +19,14 @@ import { TelemetryHistory } from "./TelemetryHistory";
 import { TelemetryPanel } from "./TelemetryPanel";
 import {
   AXIS_NAMES,
+  AXIS_ROLES,
   CRSF_CHANNEL_MAX,
   CRSF_CHANNEL_MIN,
   DEFAULT_AXES,
   DEFAULT_BUTTONS,
   MAPPING_PRESETS,
+  PROFILE_CH_OFF,
+  PROFILE_COUNT,
   applyAxisPreset,
   applyCalibrationToAxes,
   buildMapPayload,
@@ -39,6 +42,7 @@ import {
   observeCalibration,
   parseMapFile,
   pushHistory,
+  validateExpoSettings,
   validateSettings,
   type Calibration,
   type HistoryPoint,
@@ -57,6 +61,19 @@ function errorText(err: unknown): string {
 function initialDemoMode(): boolean {
   if (typeof window === "undefined") return false;
   return new URLSearchParams(window.location.search).has("demo");
+}
+
+function expoDraftsFromStatus(st: DeviceStatus): string[][] {
+  const from = (arr: number[] | undefined) =>
+    Array.from({ length: 6 }, (_, i) => {
+      const v = arr?.[i];
+      return String(typeof v === "number" && Number.isFinite(v) ? v : 0);
+    });
+  return [from(st.expo0), from(st.expo1)].slice(0, PROFILE_COUNT);
+}
+
+function emptyExpoDrafts(): string[][] {
+  return Array.from({ length: PROFILE_COUNT }, () => Array.from({ length: 6 }, () => "0"));
 }
 
 export function App() {
@@ -92,6 +109,10 @@ export function App() {
   const [draftFailsafeMs, setDraftFailsafeMs] = useState("500");
   const [draftFailsafeHold, setDraftFailsafeHold] = useState(false);
   const [draftHysteresis, setDraftHysteresis] = useState("0");
+  const [draftProfile, setDraftProfile] = useState("0");
+  const [draftProfileCh, setDraftProfileCh] = useState("off");
+  const [draftProfileTh, setDraftProfileTh] = useState("1500");
+  const [draftExpo, setDraftExpo] = useState<string[][]>(emptyExpoDrafts);
   const settingsDirtyRef = useRef(false);
 
   const [demoMode, setDemoMode] = useState<boolean>(initialDemoMode);
@@ -115,6 +136,12 @@ export function App() {
     setDraftFailsafeMs(String(st.failsafe_ms ?? 500));
     setDraftFailsafeHold(!!st.failsafe_hold);
     setDraftHysteresis(String(st.button_hysteresis ?? 0));
+    setDraftProfile(String(st.profile ?? 0));
+    setDraftProfileCh(
+      st.profile_ch === undefined || st.profile_ch >= PROFILE_CH_OFF ? "off" : String(st.profile_ch),
+    );
+    setDraftProfileTh(String(st.profile_th ?? 1500));
+    setDraftExpo(expoDraftsFromStatus(st));
   }, []);
 
   const applyMapState = useCallback((map: MapPayload) => {
@@ -470,17 +497,25 @@ export function App() {
   };
 
   const applySettings = async () => {
-    const { cutoff, deadband, failsafeMs, hysteresis, errors } = validateSettings(
+    const settingsCheck = validateSettings(
       draftCutoff,
       draftDeadband,
       isFork,
       draftFailsafeMs,
       draftHysteresis,
     );
+    const expoCheck = validateExpoSettings({
+      profile: draftProfile,
+      profileCh: draftProfileCh,
+      profileTh: draftProfileTh,
+      expo: draftExpo,
+    });
+    const errors = [...settingsCheck.errors, ...(isFork ? expoCheck.errors : [])];
     if (errors.length > 0) {
       setActionMessage({ kind: "error", text: errors.join("; ") });
       return;
     }
+    const { cutoff, deadband, failsafeMs, hysteresis } = settingsCheck;
     const smoothing = draftSmoothing;
     const failsafeHold = draftFailsafeHold;
     await runAction(async () => {
@@ -492,6 +527,15 @@ export function App() {
         await expectReply(`app set failsafe ${failsafeMs}`, (m) => m.type === "ok", 1500);
         await expectReply(`app set failsafe_hold ${failsafeHold ? 1 : 0}`, (m) => m.type === "ok", 1500);
         await expectReply(`app set hysteresis ${hysteresis}`, (m) => m.type === "ok", 1500);
+        await expectReply(`app set profile ${expoCheck.profile}`, (m) => m.type === "ok", 1500);
+        const switchCh = expoCheck.profileCh >= PROFILE_CH_OFF ? "off" : String(expoCheck.profileCh);
+        await expectReply(`app set profile_ch ${switchCh}`, (m) => m.type === "ok", 1500);
+        await expectReply(`app set profile_th ${expoCheck.profileTh}`, (m) => m.type === "ok", 1500);
+        for (let p = 0; p < PROFILE_COUNT; p++) {
+          for (let a = 0; a < 6; a++) {
+            await expectReply(`app set expo ${p} ${a} ${expoCheck.expo[p][a]}`, (m) => m.type === "ok", 1500);
+          }
+        }
         const saved = await expectReply(
           "app save",
           (m) => m.type === "ok" && (m as OkPayload).saved === true,
@@ -585,6 +629,10 @@ export function App() {
       setDraftFailsafeMs("500");
       setDraftFailsafeHold(false);
       setDraftHysteresis("0");
+      setDraftProfile("0");
+      setDraftProfileCh("off");
+      setDraftProfileTh("1500");
+      setDraftExpo(emptyExpoDrafts());
       setActionMessage(null);
       appendLog("Demo mode disabled.");
       return;
@@ -930,6 +978,111 @@ export function App() {
             />
             <span>Failsafe holds last output</span>
           </label>
+        </div>
+        <div className="expoBlock">
+          <div className="expoHead">
+            <h3 className="subhead">Expo profiles</h3>
+            <span className="hint">
+              Curve <code>y = (1 − e)·x + e·x³</code> after deadband: 0% = linear (bit-exact default), 100% =
+              pure cubic. Active:{" "}
+              <strong>Profile {((status?.profile_active ?? 0) % PROFILE_COUNT) + 1}</strong> (
+              {status?.profile_ch !== undefined && status.profile_ch < PROFILE_CH_OFF
+                ? `via CH${status.profile_ch + 1} > ${status.profile_th ?? 1500}`
+                : "manual"}
+              ).
+            </span>
+          </div>
+          <div className="expoTopRow">
+            <label className="fieldRow">
+              <span>Manual profile</span>
+              <select
+                value={draftProfile}
+                disabled={(connected && !isFork) || draftProfileCh !== "off"}
+                title="Profile used while the switch channel is off"
+                onChange={(e) => {
+                  settingsDirtyRef.current = true;
+                  setDraftProfile(e.target.value);
+                }}
+              >
+                <option value="0">Profile 1</option>
+                <option value="1">Profile 2</option>
+              </select>
+            </label>
+            <label className="fieldRow">
+              <span>Switch channel</span>
+              <select
+                value={draftProfileCh}
+                disabled={connected && !isFork}
+                title="RC channel that selects Profile 2 while above the threshold (fork setting)"
+                onChange={(e) => {
+                  settingsDirtyRef.current = true;
+                  setDraftProfileCh(e.target.value);
+                }}
+              >
+                <option value="off">Manual (off)</option>
+                {Array.from({ length: 16 }, (_, i) => (
+                  <option key={i} value={String(i)}>
+                    CH{i + 1}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="fieldRow">
+              <span>Switch threshold (raw)</span>
+              <input
+                type="number"
+                min={0}
+                max={2047}
+                step={10}
+                value={draftProfileTh}
+                disabled={connected && !isFork}
+                title="Profile 2 is selected when the switch channel is above this raw value (0–2047)"
+                onChange={(e) => {
+                  settingsDirtyRef.current = true;
+                  setDraftProfileTh(e.target.value);
+                }}
+              />
+            </label>
+          </div>
+          <div className="expoGrid">
+            <div className="expoHeader">
+              <span>Axis</span>
+              <span>Profile 1 expo (%)</span>
+              <span>Profile 2 expo (%)</span>
+            </div>
+            {AXIS_NAMES.map((name, a) => (
+              <div className="expoRow" key={name}>
+                <span className="axisName">
+                  {name}
+                  <small>{AXIS_ROLES[a]}</small>
+                </span>
+                {Array.from({ length: PROFILE_COUNT }, (_, p) => (
+                  <input
+                    key={p}
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={draftExpo[p]?.[a] ?? "0"}
+                    aria-label={`Profile ${p + 1} ${name} expo`}
+                    disabled={connected && !isFork}
+                    title="Expo percentage 0–100 for this profile and axis"
+                    onChange={(e) => {
+                      settingsDirtyRef.current = true;
+                      const value = e.target.value;
+                      setDraftExpo((prev) =>
+                        prev.map((row, pi) =>
+                          pi === p ? row.map((cell, ai) => (ai === a ? value : cell)) : row,
+                        ),
+                      );
+                    }}
+                  />
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="actions applyRow">
           <button
             type="button"
             className="primary"
@@ -938,14 +1091,17 @@ export function App() {
           >
             Apply settings
           </button>
+          <span className="hint">Applies smoothing/cutoff, deadband, failsafe, hysteresis and expo profiles.</span>
         </div>
         <p className="hint">
           Cutoff range 0.1–1000 Hz (default 50 Hz, smoothing off). Fork extras: failsafe timeout 100–5000 ms
           (default 500; without it the HID reports the safe failsafe axes `[0, 0, -32767, 0, 0, 0]`, with
           hold enabled it keeps the last sticks/buttons), button hysteresis 0–500 counts (default 0 = single
-          threshold `raw &gt; th`; with h the button presses above `th+h` and releases at/below `th-h`). On
-          fork firmware settings are written to RAM and saved to flash right away with <code>app save</code>;
-          upstream firmware stores them automatically.
+          threshold `raw &gt; th`; with h the button presses above `th+h` and releases at/below `th-h`). Expo
+          profiles: 0–100% per axis for two profiles (default 0 = linear); Profile 2 is selected while the
+          chosen switch channel is above the threshold, otherwise the manual profile is used. On fork firmware
+          settings are written to RAM and saved to flash right away with <code>app save</code>; upstream
+          firmware stores them automatically.
         </p>
         <div className="actions">
           <button

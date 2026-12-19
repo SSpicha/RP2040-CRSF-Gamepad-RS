@@ -29,7 +29,8 @@ use crsf_core::{
     parse_map_json, parse_passthrough_baud, reset_mapping, status_json, status_led_color, Channels,
     Config, ConfigLogPlan, ConfigLogPlanner, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats,
     Smoother, BUTTON_HYSTERESIS_MAX, CONFIG_SLOTS_PER_SECTOR, CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ,
-    CUTOFF_MIN_HZ, DEFAULT_CONFIG, FAILSAFE_MS_MAX, FAILSAFE_MS_MIN, PROTO,
+    CUTOFF_MIN_HZ, DEFAULT_CONFIG, EXPO_MAX, FAILSAFE_MS_MAX, FAILSAFE_MS_MIN, PROFILE_CH_OFF,
+    PROFILE_COUNT, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -835,6 +836,47 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
                 return Err("bad hysteresis");
             }
             cfg.button_hysteresis = v as u16;
+        }
+        (Some("profile"), Some(value)) => {
+            let v: i32 = value.parse().map_err(|_| "bad profile")?;
+            if !(0..PROFILE_COUNT as i32).contains(&v) {
+                return Err("bad profile");
+            }
+            cfg.profile = v as u8;
+        }
+        (Some("profile_ch"), Some(value)) => {
+            let v: i32 = match value {
+                "off" | "none" | "manual" => PROFILE_CH_OFF as i32,
+                _ => value.parse().map_err(|_| "bad profile_ch")?,
+            };
+            if !(0..=PROFILE_CH_OFF as i32).contains(&v) {
+                return Err("bad profile_ch");
+            }
+            cfg.profile_ch = v as u8;
+        }
+        (Some("profile_th"), Some(value)) => {
+            let v: i32 = value.parse().map_err(|_| "bad profile_th")?;
+            if !(0..=2047).contains(&v) {
+                return Err("bad profile_th");
+            }
+            cfg.profile_th = v as u16;
+        }
+        (Some("expo"), Some(profile)) => {
+            let p: usize = profile.parse().map_err(|_| "bad expo")?;
+            let axis: usize = it
+                .next()
+                .ok_or("bad expo")?
+                .parse()
+                .map_err(|_| "bad expo")?;
+            let v: i32 = it
+                .next()
+                .ok_or("bad expo")?
+                .parse()
+                .map_err(|_| "bad expo")?;
+            if p >= PROFILE_COUNT || axis >= 6 || !(0..=EXPO_MAX as i32).contains(&v) {
+                return Err("bad expo");
+            }
+            cfg.expo[p][axis] = v as u8;
         }
         _ => return Err("bad set command"),
     }

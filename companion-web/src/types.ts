@@ -58,6 +58,18 @@ export interface DeviceStatus {
   failsafe_hold?: boolean;
   /** Button hysteresis half-band in raw counts (0 = single threshold). */
   button_hysteresis?: number;
+  /** Manual expo profile (0 or 1) used while `profile_ch` is off. */
+  profile?: number;
+  /** RC channel (0–15) selecting profile 1 above `profile_th`; 16 = manual. */
+  profile_ch?: number;
+  /** Profile switch threshold in raw counts (0–2047). */
+  profile_th?: number;
+  /** Expo profile currently applied by the firmware (runtime value). */
+  profile_active?: number;
+  /** Expo percentage per HID axis (X, Y, Z, RX, RY, RZ) for profile 1. */
+  expo0?: number[];
+  /** Expo percentage per HID axis for profile 2. */
+  expo1?: number[];
 }
 
 export interface MapPayload {
