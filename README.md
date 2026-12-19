@@ -68,10 +68,15 @@ same time. Receiver: `TX → GP1`; USB-UART adapter: `TX → GP1`, `RX ← GP0`.
 
 *Web companion in demo mode (`?demo=1`) — live telemetry, gamepad preview and channels.*
 
-Open `companion-app.html` in desktop Chrome/Edge (Web Serial needs `https://`
-or `localhost`; append `?demo=1` for a simulated device without hardware),
-click **Connect** and pick the Pico's COM port. The app is one static HTML
-file and can be hosted on any static host.
+**Hosted (HTTPS):** <https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/> —
+open it in desktop Chrome/Edge, click **Connect** and pick the Pico's COM port.
+Append `?demo=1` (<https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/?demo=1>)
+for a simulated device without hardware.
+
+You can also open `companion-app.html` from Releases or the repository
+locally, or run the dev server (Web Serial needs `https://` or `localhost`).
+The app is one static HTML file; the Pages workflow deploys
+`companion-web/dist` on every change under `companion-web/`.
 
 ```powershell
 cd companion-web

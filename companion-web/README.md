@@ -103,15 +103,20 @@ Web Serial is available only in Chromium-based browsers (Chrome, Edge) and
 only in a secure context: `https://…` or `http://localhost` / `127.0.0.1`.
 Firefox and Safari do not implement Web Serial; demo mode still works there.
 
+- **Hosted (GitHub Pages)**:
+  <https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/> — demo mode:
+  <https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/?demo=1>. Deployed by
+  `.github/workflows/pages.yml` (`npm ci`, `npm test`, `npm run build`,
+  publish `dist/`) on pushes touching `companion-web/`.
 - **Local dev**: `npm run dev` and open `http://127.0.0.1:5173`.
 - **Local production build**: `npm run preview` (or any static file server on
   localhost) serving `dist/index.html`.
-- **Hosting**: the app is a single static HTML file with no backend, so any
-  static host works — GitHub Pages, Cloudflare Pages, Netlify, Vercel, or a
-  plain web server. Upload `dist/index.html` (or publish the `dist` directory
-  built with `npm run build`). HTTPS is provided by the host, which satisfies
-  the Web Serial secure-context requirement. Nothing is sent to the host:
-  serial traffic stays between the browser and the RP2040.
+- **Other hosts**: the app is a single static HTML file with no backend, so
+  any static host works — Cloudflare Pages, Netlify, Vercel, or a plain web
+  server. Upload `dist/index.html` (or publish the `dist` directory built
+  with `npm run build`). HTTPS is provided by the host, which satisfies the
+  Web Serial secure-context requirement. Nothing is sent to the host: serial
+  traffic stays between the browser and the RP2040.
 - Add `?demo=1` to the URL to open directly in demo mode (useful for a hosted
   landing page or testing the UI without hardware).
 
