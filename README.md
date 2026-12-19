@@ -61,6 +61,10 @@ same time. Receiver: `TX → GP1`; USB-UART adapter: `TX → GP1`, `RX ← GP0`.
 
 ## Web companion
 
+![RP2040 CRSF Companion in demo mode: telemetry cards, gamepad preview and channel bars](docs/images/companion-web.png)
+
+*Web companion in demo mode (`?demo=1`) — live telemetry, gamepad preview and channels.*
+
 Open `companion-app.html` in desktop Chrome/Edge (Web Serial needs `https://`
 or `localhost`; append `?demo=1` for a simulated device without hardware),
 click **Connect** and pick the Pico's COM port. The app is one static HTML

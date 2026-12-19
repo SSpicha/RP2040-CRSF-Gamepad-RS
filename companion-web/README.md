@@ -1,5 +1,9 @@
 # RP2040 CRSF Companion (web app)
 
+![Companion web app in demo mode](../docs/images/companion-web.png)
+
+*Demo mode (`?demo=1`): simulated telemetry, gamepad preview and channels.*
+
 Web Serial configurator for **RP2040-CRSF-Gamepad-RS** (fork, protocol `0.2.0-fork`).
 It also talks to upstream RP2040 CRSF gamepad firmware (`1.0`) where the
 protocol allows; fork-only controls are hidden or disabled automatically.
@@ -75,7 +79,9 @@ npm run preview        # serve the production build locally
 `npm run build` inlines JavaScript and CSS into one self-contained
 `dist/index.html` (`vite-plugin-singlefile`), ~181 kB (58 kB gzip).
 A copy of the latest build is kept at `companion-app.html` for opening
-directly.
+directly. The README screenshot (`../docs/images/companion-web.png`) is a
+headless Chromium capture of `dist/index.html?demo=1` at 1440 px width,
+cropped to the telemetry, live preview and channels sections.
 
 Structure:
 
