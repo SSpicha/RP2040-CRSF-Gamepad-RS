@@ -976,6 +976,172 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
     Some((cfg, seq))
 }
 
+// ---------------------------------------------------------------------------
+// Append-only config log (two 4 KiB sectors, 32 record slots each)
+// ---------------------------------------------------------------------------
+//
+// Writing a config record used to erase a 4 KiB flash sector every save. On
+// the RP2040 a sector erase takes ~20 ms and blocks the core with interrupts
+// disabled, stalling the 1 kHz HID tick. Instead, each sector is treated as a
+// log of 32 fixed-size slots: a normal save only programs the next erased slot
+// (page program, ~1 ms); the *other* sector is erased only when the active
+// sector is full (once per 32 saves), while the newest record stays intact in
+// the active sector. Power loss during a program only tears the slot being
+// written, which fails its CRC and is skipped on the next boot.
+
+/// Size of one record slot in the config log (bytes).
+pub const CONFIG_SLOT_SIZE: usize = 128;
+/// Record slots in one 4 KiB config sector.
+pub const CONFIG_SLOTS_PER_SECTOR: usize = 32;
+const _: () = assert!(CONFIG_SLOTS_PER_SECTOR * CONFIG_SLOT_SIZE == 4096);
+
+/// Result of inspecting one config-log slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfigSlotScan {
+    /// Every byte is 0xFF: the slot was never programmed since the last erase
+    /// and can be appended to without erasing.
+    pub erased: bool,
+    /// Decoded record (v1 migrated to v2, CRC verified) if the slot is valid.
+    pub record: Option<(Config, u32)>,
+}
+
+/// Inspect one [`CONFIG_SLOT_SIZE`]-byte config-log slot. Accepts both the v2
+/// (99-byte) and legacy v1 (94-byte) encodings; trailing slot bytes are
+/// ignored, which keeps records written by the old single-record layout at
+/// offset 0 of a sector readable.
+pub fn scan_config_slot(slot: &[u8]) -> ConfigSlotScan {
+    let erased = slot.iter().all(|&b| b == 0xFF);
+    let record = if erased { None } else { decode_config(slot) };
+    ConfigSlotScan { erased, record }
+}
+
+/// Where the next record goes, derived from scanning both log sectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfigLogPlan {
+    /// Newest valid record, or `DEFAULT_CONFIG` when `has_record` is false.
+    pub config: Config,
+    /// Sequence number of the newest valid record (0 when none).
+    pub seq: u32,
+    pub has_record: bool,
+    /// Target sector for the next record: 0 = first (A), 1 = second (B).
+    pub write_sector: u8,
+    /// Target slot within the sector (`0..CONFIG_SLOTS_PER_SECTOR`).
+    pub write_slot: usize,
+    /// The target sector must be erased before programming the new record.
+    pub erase_before_write: bool,
+}
+
+/// Incremental scanner/planner for the two-sector append-only config log.
+///
+/// Feed every slot of both sectors with [`observe`](Self::observe), then call
+/// [`finish`](Self::finish).
+#[derive(Clone, Copy, Debug)]
+pub struct ConfigLogPlanner {
+    has_record: bool,
+    config: Config,
+    seq: u32,
+    active_sector: u8,
+    /// One past the highest non-erased slot seen in each sector.
+    next_slot: [usize; 2],
+    /// No non-erased slot has been seen in the sector (it is all 0xFF).
+    all_erased: [bool; 2],
+}
+
+impl ConfigLogPlanner {
+    pub const fn new() -> Self {
+        Self {
+            has_record: false,
+            config: DEFAULT_CONFIG,
+            seq: 0,
+            active_sector: 0,
+            next_slot: [0, 0],
+            all_erased: [true, true],
+        }
+    }
+
+    /// Inspect `slot` (bytes of length [`CONFIG_SLOT_SIZE`]) of `sector`
+    /// (0 = A, 1 = B). Slots may be fed in any order.
+    pub fn observe(&mut self, sector: u8, slot: usize, bytes: &[u8]) {
+        let s = (sector & 1) as usize;
+        let info = scan_config_slot(bytes);
+        if !info.erased {
+            self.all_erased[s] = false;
+            if slot + 1 > self.next_slot[s] {
+                self.next_slot[s] = slot + 1;
+            }
+        }
+        if let Some((cfg, seq)) = info.record {
+            // Newest record wins; on a tie the later-fed slot wins.
+            if !self.has_record || seq >= self.seq {
+                self.has_record = true;
+                self.config = cfg;
+                self.seq = seq;
+                self.active_sector = s as u8;
+            }
+        }
+    }
+
+    /// Choose the sector/slot for the next append.
+    pub fn finish(self) -> ConfigLogPlan {
+        const FULL: usize = CONFIG_SLOTS_PER_SECTOR;
+        if self.has_record {
+            let active = self.active_sector as usize;
+            let next = self.next_slot[active];
+            if next < FULL {
+                return ConfigLogPlan {
+                    config: self.config,
+                    seq: self.seq,
+                    has_record: true,
+                    write_sector: self.active_sector,
+                    write_slot: next,
+                    erase_before_write: false,
+                };
+            }
+            // Active sector full: reuse the other sector. Its records are all
+            // older than the newest record, which stays intact in the active
+            // sector while the other sector is erased.
+            let other = active ^ 1;
+            ConfigLogPlan {
+                config: self.config,
+                seq: self.seq,
+                has_record: true,
+                write_sector: other as u8,
+                write_slot: 0,
+                erase_before_write: !self.all_erased[other],
+            }
+        } else {
+            // No valid record (fresh flash or only torn writes): append after
+            // any garbage first, preferring sector A.
+            for s in 0..2 {
+                if self.next_slot[s] < FULL {
+                    return ConfigLogPlan {
+                        config: DEFAULT_CONFIG,
+                        seq: 0,
+                        has_record: false,
+                        write_sector: s as u8,
+                        write_slot: self.next_slot[s],
+                        erase_before_write: false,
+                    };
+                }
+            }
+            ConfigLogPlan {
+                config: DEFAULT_CONFIG,
+                seq: 0,
+                has_record: false,
+                write_sector: 0,
+                write_slot: 0,
+                erase_before_write: true,
+            }
+        }
+    }
+}
+
+impl Default for ConfigLogPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1747,5 +1913,268 @@ mod tests {
         let short_rc = build_crsf_frame(0xC8, CRSF_TYPE_RC_CHANNELS_PACKED, &[0; 10]);
         p.push_bytes(&short_rc);
         assert_eq!(p.next_frame(), Some(Ok(CrsfFrame::Other(CRSF_TYPE_RC_CHANNELS_PACKED))));
+    }
+
+    // ---- append-only config log ----
+
+    const SECTOR_BYTES: usize = CONFIG_SLOTS_PER_SECTOR * CONFIG_SLOT_SIZE;
+
+    /// Two-sector NOR-flash model for the config log: erased = 0xFF,
+    /// programming only clears bits (AND), erasing resets a whole sector.
+    struct ConfigFlashSim {
+        sectors: [[u8; SECTOR_BYTES]; 2],
+        erases: u32,
+    }
+
+    impl ConfigFlashSim {
+        fn new() -> Self {
+            Self { sectors: [[0xFF; SECTOR_BYTES]; 2], erases: 0 }
+        }
+
+        fn slot(&self, sector: usize, slot: usize) -> &[u8] {
+            let start = slot * CONFIG_SLOT_SIZE;
+            &self.sectors[sector][start..start + CONFIG_SLOT_SIZE]
+        }
+
+        fn plan(&self) -> ConfigLogPlan {
+            let mut planner = ConfigLogPlanner::new();
+            for (sector, data) in self.sectors.iter().enumerate() {
+                for slot in 0..CONFIG_SLOTS_PER_SECTOR {
+                    let start = slot * CONFIG_SLOT_SIZE;
+                    planner.observe(sector as u8, slot, &data[start..start + CONFIG_SLOT_SIZE]);
+                }
+            }
+            planner.finish()
+        }
+
+        fn erase(&mut self, sector: usize) {
+            self.sectors[sector] = [0xFF; SECTOR_BYTES];
+            self.erases += 1;
+        }
+
+        fn program(&mut self, sector: usize, slot: usize, data: &[u8]) {
+            assert!(data.len() <= CONFIG_SLOT_SIZE);
+            let start = slot * CONFIG_SLOT_SIZE;
+            for (i, &b) in data.iter().enumerate() {
+                self.sectors[sector][start + i] &= b;
+            }
+        }
+
+        /// Mirrors firmware `save_config`: plan, erase if needed, program.
+        fn save(&mut self, cfg: &Config, seq_hint: u32) -> u32 {
+            let plan = self.plan();
+            let base = if plan.has_record { plan.seq } else { seq_hint };
+            let new_seq = base.wrapping_add(1);
+            let sector = plan.write_sector as usize;
+            if plan.erase_before_write {
+                self.erase(sector);
+            }
+            self.program(sector, plan.write_slot, &encode_config(cfg, new_seq));
+            new_seq
+        }
+    }
+
+    #[test]
+    fn config_log_fresh_flash_plans_sector_a_slot_0() {
+        let sim = ConfigFlashSim::new();
+        let plan = sim.plan();
+        assert!(!plan.has_record);
+        assert_eq!(plan.seq, 0);
+        assert_eq!(plan.config, DEFAULT_CONFIG);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, false));
+    }
+
+    #[test]
+    fn config_log_appends_without_erase_until_both_sectors_are_full() {
+        let mut sim = ConfigFlashSim::new();
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.deadband = 7;
+        let mut seq = 0;
+        // 32 saves fill sector A (slots 0..31) with page programs only.
+        for i in 0..CONFIG_SLOTS_PER_SECTOR {
+            seq = sim.save(&cfg, seq);
+            assert_eq!(seq, i as u32 + 1);
+            let plan = sim.plan();
+            assert!(plan.has_record);
+            assert_eq!(plan.seq, seq);
+            assert_eq!(plan.config, cfg);
+            if i + 1 < CONFIG_SLOTS_PER_SECTOR {
+                assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, i + 1, false));
+            }
+        }
+        assert_eq!(sim.erases, 0);
+        // Sector A is full: switch to sector B slot 0, still erased -> no erase.
+        let plan = sim.plan();
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (1, 0, false));
+        seq = sim.save(&cfg, seq);
+        assert_eq!(seq, 33);
+        assert_eq!(sim.erases, 0);
+        // Fill B slots 1..31 (saves 34..64): no erase either.
+        for _ in 0..CONFIG_SLOTS_PER_SECTOR - 1 {
+            seq = sim.save(&cfg, seq);
+        }
+        assert_eq!(seq, 64);
+        assert_eq!(sim.erases, 0);
+        assert_eq!(sim.plan().seq, 64);
+        assert_eq!(sim.plan().config, cfg);
+        // Both sectors full -> save 65 erases the older sector (A) and writes A slot 0.
+        let plan = sim.plan();
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, true));
+        cfg.deadband = 9;
+        seq = sim.save(&cfg, seq);
+        assert_eq!(seq, 65);
+        assert_eq!(sim.erases, 1);
+        let plan = sim.plan();
+        assert_eq!(plan.seq, 65);
+        assert_eq!(plan.config, cfg);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+        // Sector B still holds seq 64 as the previous good record.
+        let mut best_b = 0;
+        for slot in 0..CONFIG_SLOTS_PER_SECTOR {
+            if let Some((_, s)) = decode_config(sim.slot(1, slot)) {
+                best_b = best_b.max(s);
+            }
+        }
+        assert_eq!(best_b, 64);
+    }
+
+    #[test]
+    fn config_log_reads_legacy_single_record_sectors() {
+        // Old firmware erased a sector and wrote one record at offset 0 (slot 0).
+        let mut sim = ConfigFlashSim::new();
+        let mut older = DEFAULT_CONFIG;
+        older.deadband = 6;
+        older.smoothing = true;
+        older.cutoff_hz = 25.0;
+        sim.program(0, 0, &encode_config(&older, 50));
+        let mut newest = older;
+        newest.axes[0].max = 1500;
+        newest.buttons[0] = ButtonCfg { ch: 12, th: 1700 };
+        sim.program(1, 0, &encode_config(&newest, 51));
+
+        let plan = sim.plan();
+        assert!(plan.has_record);
+        assert_eq!(plan.seq, 51);
+        assert_eq!(plan.config, newest);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (1, 1, false));
+
+        // Appending slot 1 shares the 256-byte flash page with slot 0; NOR
+        // programming only clears bits in slot 1, the old record stays valid.
+        let seq = sim.save(&newest, plan.seq);
+        assert_eq!(seq, 52);
+        assert_eq!(sim.erases, 0);
+        assert_eq!(decode_config(sim.slot(1, 0)), Some((newest, 51)));
+        assert_eq!(sim.plan().seq, 52);
+        assert_eq!(sim.plan().config, newest);
+        assert_eq!((sim.plan().write_sector, sim.plan().write_slot), (1, 2));
+    }
+
+    #[test]
+    fn config_log_migrates_legacy_v1_record() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.axes[0].max = 1500;
+        cfg.deadband = 10;
+        let v2 = encode_config(&cfg, 77);
+        let mut v1 = [0u8; CONFIG_V1_BYTES];
+        v1[..90].copy_from_slice(&v2[..90]);
+        v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let crc = crc32(&v1[..90]);
+        v1[90..94].copy_from_slice(&crc.to_le_bytes());
+
+        let mut sim = ConfigFlashSim::new();
+        sim.program(0, 0, &v1);
+        let plan = sim.plan();
+        assert!(plan.has_record);
+        assert_eq!(plan.seq, 77);
+        assert_eq!(plan.config.axes[0].max, 1500);
+        assert_eq!(plan.config.deadband, 10);
+        assert!(!plan.config.smoothing);
+        assert_eq!(plan.config.cutoff_hz, 50.0);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+
+        // The next save writes a v2 record after the migrated one.
+        let seq = sim.save(&plan.config, plan.seq);
+        assert_eq!(seq, 78);
+        assert_eq!(decode_config(sim.slot(0, 1)), Some((plan.config, 78)));
+        assert_eq!(decode_config(sim.slot(0, 0)).map(|(_, s)| s), Some(77));
+    }
+
+    #[test]
+    fn config_log_torn_or_corrupt_newest_record_falls_back_to_previous() {
+        let mut sim = ConfigFlashSim::new();
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.deadband = 5;
+        let seq = sim.save(&cfg, 0); // seq 1 -> A slot 0
+        assert_eq!(seq, 1);
+
+        // Power loss mid-program of the next record: only 60 bytes made it
+        // into slot 1 and the CRC bytes never arrived.
+        let plan = sim.plan();
+        assert_eq!((plan.write_sector, plan.write_slot), (0, 1));
+        let next = encode_config(&cfg, 2);
+        sim.program(0, plan.write_slot, &next[..60]);
+        let plan = sim.plan();
+        assert!(plan.has_record);
+        assert_eq!(plan.seq, 1);
+        assert_eq!(plan.config, cfg);
+        // The torn slot is skipped (never overwritten in place), no erase.
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 2, false));
+
+        // The next save goes after the torn slot and becomes the newest.
+        let mut cfg2 = cfg;
+        cfg2.deadband = 12;
+        let seq = sim.save(&cfg2, plan.seq);
+        assert_eq!(seq, 2);
+        assert_eq!(sim.plan().seq, 2);
+        assert_eq!(sim.plan().config, cfg2);
+        assert_eq!((sim.plan().write_sector, sim.plan().write_slot), (0, 3));
+
+        // Corruption in the newest valid slot (slot 2) destroys its magic, so
+        // the scanner falls back to slot 0 (seq 1) but still appends after the
+        // last non-erased slot (slot 3).
+        sim.sectors[0][2 * CONFIG_SLOT_SIZE] = 0x00;
+        assert_eq!(decode_config(sim.slot(0, 2)), None);
+        let plan = sim.plan();
+        assert_eq!(plan.seq, 1);
+        assert_eq!(plan.config, cfg);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 3, false));
+    }
+
+    #[test]
+    fn config_log_without_valid_records_skips_garbage_and_erases_when_full() {
+        // Torn first-ever write in slot 0: no record yet, append to slot 1.
+        let mut sim = ConfigFlashSim::new();
+        sim.program(0, 0, &[0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]);
+        let plan = sim.plan();
+        assert!(!plan.has_record);
+        assert_eq!(plan.config, DEFAULT_CONFIG);
+        assert_eq!(plan.seq, 0);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 1, false));
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.deadband = 3;
+        let seq = sim.save(&cfg, 0);
+        assert_eq!(seq, 1);
+        assert_eq!(sim.erases, 0);
+        assert_eq!(sim.plan().seq, 1);
+        assert_eq!(sim.plan().config, cfg);
+
+        // All 64 slots filled with garbage (no valid CRC anywhere): the next
+        // write erases sector A and starts at slot 0.
+        let mut sim = ConfigFlashSim::new();
+        for sector in 0..2 {
+            for slot in 0..CONFIG_SLOTS_PER_SECTOR {
+                sim.program(sector, slot, &[0xAA; CONFIG_SLOT_SIZE]);
+            }
+        }
+        let plan = sim.plan();
+        assert!(!plan.has_record);
+        assert_eq!(plan.config, DEFAULT_CONFIG);
+        assert_eq!((plan.write_sector, plan.write_slot, plan.erase_before_write), (0, 0, true));
+        let seq = sim.save(&cfg, 0);
+        assert_eq!(seq, 1);
+        assert_eq!(sim.erases, 1);
+        assert_eq!(sim.plan().seq, 1);
+        assert_eq!(sim.plan().config, cfg);
+        assert_eq!((sim.plan().write_sector, sim.plan().write_slot), (0, 1));
     }
 }

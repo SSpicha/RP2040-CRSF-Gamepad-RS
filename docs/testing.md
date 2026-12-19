@@ -3,14 +3,17 @@
 ## Host unit tests (`crsf-core`)
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 36 tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 42 tests
 ```
 
 The `no_std` logic crate is tested on the host: CRSF framing/CRC and
 `LinkStatistics` decoding, axis mapping/deadband/invert, HID report building
 and buttons, failsafe, PT1 smoothing, config codec v1/v2 round-trip and
-validation, JSON status/config/map formatting, `link_quality_pct` formulas,
-`app set map` parsing, passthrough baud parsing and LED patterns.
+validation, the append-only config log (appends without erasing until both
+sectors fill, sector reuse/erase, legacy v1 and single-record layout
+compatibility, torn/corrupt records), JSON status/config/map formatting,
+`link_quality_pct` formulas, `app set map` parsing, passthrough baud parsing
+and LED patterns.
 
 ## Companion web tests (`companion-web/`)
 
@@ -99,13 +102,21 @@ Scenarios:
 
 ### Latest verified results
 
-RP2040 Pico + CH340 adapter (no receiver), firmware `firmware.uf2` 203,264 B,
-SHA256 `5F9BB953…`:
+RP2040 Pico + CH340 adapter (no receiver), firmware `firmware.uf2` 205,312 B,
+SHA256 `A27494E7…`:
 
-- **182/182** harness checks, **36/36** host unit tests, `hid_hz=1000`,
-  `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming
-  (a single ~20 ms stall appears only in the 1 s window that contains a
-  blocking flash sector erase on `app save` or an auto-saving command).
+- **182/182** harness checks, **42/42** host unit tests, `hid_hz=1000`,
+  `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
+  A regular `app save`/auto-save appends a record to the config log without
+  erasing and costs one ~8–9 ms HID stall (`hid_missed_ticks=1`), down from
+  ~20 ms for the old erase-every-save layout; only the sector-reuse save
+  (every 32nd save) still erases a 4 KiB sector (~25 ms).
+- Config log on hardware: after flashing over a legacy single-record sector
+  (`seq 186`) the firmware loaded it and appended saves 187..217 into the
+  same sector with no erase (31 consecutive appends); save 218 triggered the
+  predicted sector reuse + erase (~25 ms stall, `hid_missed_ticks=1`), and
+  the full 182-check harness then passed with wraps, `app save` persistence
+  and `app reboot` checks (ending at `seq 259`).
 - PT1 smoothing at 5 Hz yields 16 distinct intermediate HID values per 200 ms
   step (`0 → 3813 → 13400 → 19405 → … → 32766`), monotonic in both directions,
   persists across `app save`/`app reboot`, and disabling it makes the next

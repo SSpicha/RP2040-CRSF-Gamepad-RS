@@ -151,8 +151,22 @@ range, deadband 0..1000, cutoff finite 0.1..=1000 Hz, map thresholds
 900..1900.
 
 Flash record: magic `CRSF`, version 2, `seq`, 99 bytes total (deadband, axes,
-buttons, smoothing flag, f32 cutoff, CRC32). Legacy 94-byte version 1 records
-are still decoded and get smoothing off / 50 Hz defaults. Slots are the last
-two 4 KiB sectors at offsets `0x1FE000` and `0x1FF000` (last 8 KiB of the
-2 MiB flash); alternating writes plus read-back verification mean a failed
-save cannot destroy the previous record.
+buttons, smoothing flag, f32 cutoff, CRC32). The last two 4 KiB sectors of the
+2 MiB flash (`0x1FE000`, `0x1FF000`) form an append-only log: each sector has
+32 slots of 128 bytes holding one record each.
+
+- A save scans both sectors, picks the newest valid record (highest `seq`,
+  CRC32 and field validation) and programs the next erased slot of that
+  sector. That is a single page program with no sector erase (~8 ms HID stall
+  instead of ~20 ms for the previous erase-every-save layout).
+- When the active sector is full (32 records), the other sector is erased and
+  reused; all its records are older than the newest record, which stays intact
+  in the active sector. This erase happens once per 32 saves (~25 ms stall).
+- A record torn by power loss or corrupted fails validation and is skipped
+  (its slot is never overwritten in place): the previous valid record is
+  loaded and the next save appends after the damaged slot.
+- After programming, the slot is read back and verified before `app save`
+  reports success.
+- Backward compatible: records written by the previous single-record layout at
+  offset 0 of a sector are read as slot 0, and legacy 94-byte version 1
+  records are still decoded (migrated with smoothing off / 50 Hz defaults).

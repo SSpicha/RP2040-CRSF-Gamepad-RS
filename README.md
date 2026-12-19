@@ -32,8 +32,10 @@ reboots into the bootloader without BOOTSEL.
   (`[0,0,-32767,0,0,0]`, buttons released) and keeps streaming HID.
 - **PT1 axis smoothing**: cutoff 0.1–1000 Hz (default off, 50 Hz), applied to
   6 axes at the HID rate; filter state resets on failsafe.
-- **Flash config v2**: 99-byte CRC32 record in the last two 4 KiB sectors
-  (alternating slots, verify-after-write; v1 records migrate automatically).
+- **Flash config v2**: 99-byte CRC32 records in a two-sector append-only log
+  (32 slots per 4 KiB sector; a save programs the next erased slot and erases
+  the old sector only once per 32 saves, verify-after-write; legacy v1 and
+  single-record layouts migrate automatically).
 - **Status LEDs**: WS2812 on GP16 (GRB, brightness 40) — orange 150 ms blink =
   passthrough, red 500 ms blink = failsafe, green = active link, cyan = active
   link with smoothing; plus the GP25 link LED.
@@ -107,7 +109,7 @@ record layout are documented in [docs/cli.md](docs/cli.md).
 Prerequisites: Rust stable with the `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 36 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 42 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 python tools\crsf_debug.py --selftest                     # encoder self-test, no hardware
@@ -119,7 +121,7 @@ Hardware harness (Pico + USB-UART adapter on COM12, wiring above):
 python tools\crsf_debug.py --sim COMx      # 182 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 182/182 harness checks, 36/36 host unit tests, 17/17
+Latest verified state: 182/182 harness checks, 42/42 host unit tests, 17/17
 companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
 valid, HID 1000 Hz, 0 missed ticks). Test details and scenario list:
 [docs/testing.md](docs/testing.md).

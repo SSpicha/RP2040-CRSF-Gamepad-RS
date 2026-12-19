@@ -26,8 +26,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crsf_core::{
     build_report_smoothed, config_json, cutoff_tenths, decode_config, encode_config, map_json,
     parse_map_json, parse_passthrough_baud, reset_mapping, status_json, status_led_color, Channels,
-    Config, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats, Smoother, CUTOFF_MAX_HZ,
-    CUTOFF_MIN_HZ, DEFAULT_CONFIG, PROTO,
+    Config, ConfigLogPlan, ConfigLogPlanner, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats,
+    Smoother, CONFIG_SLOTS_PER_SECTOR, CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ, CUTOFF_MIN_HZ,
+    DEFAULT_CONFIG, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -64,9 +65,10 @@ bind_interrupts!(struct Irqs {
 
 const CRSF_BAUD: u32 = 420_000;
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
-/// Last two 4 KiB sectors of the 2 MiB flash are reserved for config.
+/// Last two 4 KiB sectors of the 2 MiB flash are reserved for the config log.
 const CFG_SECTOR_A: u32 = 0x1F_E000;
 const CFG_SECTOR_B: u32 = 0x1F_F000;
+const _: () = assert!(ERASE_SIZE == CONFIG_SLOTS_PER_SECTOR * CONFIG_SLOT_SIZE);
 
 /// Passthrough: reboot back to gamepad mode after this long without any byte
 /// (only once at least one byte has been exchanged), same watchdog as upstream.
@@ -190,46 +192,67 @@ fn set_config(cfg: Config) {
 }
 
 // ---------------------------------------------------------------------------
-// Config persistence: two alternating sectors, CRC-protected record
+// Config persistence: append-only log in two 4 KiB sectors
 // ---------------------------------------------------------------------------
+//
+// Each sector is a log of CONFIG_SLOTS_PER_SECTOR slots (CONFIG_SLOT_SIZE
+// bytes) holding CRC32-protected records. A save normally only programs the
+// next erased slot (page program, ~1 ms instead of a ~20 ms sector erase), so
+// the 1 kHz HID tick barely notices it; the other sector is erased only when
+// the active sector is full (once per 32 saves) while the newest record stays
+// intact in the active sector. Records written by the previous single-record
+// layout at offset 0 of a sector, and legacy v1 records, are still read. The
+// planner lives in `crsf_core::ConfigLogPlanner` and is unit-tested on host.
 
 #[repr(align(4))]
-struct AlignedBuf([u8; 128]);
+struct AlignedBuf([u8; CONFIG_SLOT_SIZE]);
 
-fn read_slot(flash: &mut CfgFlash, sector: u32) -> Option<(Config, u32)> {
-    let mut buf = AlignedBuf([0u8; 128]);
-    flash.blocking_read(sector, &mut buf.0).ok()?;
-    decode_config(&buf.0)
+/// Scan all slots of both config sectors and plan the next append.
+fn scan_config_log(flash: &mut CfgFlash) -> ConfigLogPlan {
+    let mut planner = ConfigLogPlanner::new();
+    for (sector, base) in [CFG_SECTOR_A, CFG_SECTOR_B].into_iter().enumerate() {
+        for slot in 0..CONFIG_SLOTS_PER_SECTOR {
+            let mut buf = AlignedBuf([0u8; CONFIG_SLOT_SIZE]);
+            let offset = base + (slot * CONFIG_SLOT_SIZE) as u32;
+            if flash.blocking_read(offset, &mut buf.0).is_err() {
+                continue;
+            }
+            planner.observe(sector as u8, slot, &buf.0);
+        }
+    }
+    planner.finish()
 }
 
 fn load_config(flash: &mut CfgFlash) -> (Config, u32) {
-    match (read_slot(flash, CFG_SECTOR_A), read_slot(flash, CFG_SECTOR_B)) {
-        (Some(a), Some(b)) => {
-            if a.1 >= b.1 {
-                a
-            } else {
-                b
-            }
-        }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => (DEFAULT_CONFIG, 0),
+    let plan = scan_config_log(flash);
+    if plan.has_record {
+        (plan.config, plan.seq)
+    } else {
+        (DEFAULT_CONFIG, 0)
     }
 }
 
 fn save_config(flash: &mut CfgFlash, cfg: &Config, seq: u32) -> Result<u32, ()> {
-    let new_seq = seq.wrapping_add(1);
-    // Alternate sectors so a failed save never destroys the last good record.
-    let target = if new_seq & 1 == 1 { CFG_SECTOR_A } else { CFG_SECTOR_B };
-    flash
-        .blocking_erase(target, target + ERASE_SIZE as u32)
-        .map_err(|_| ())?;
+    // Scan fresh on every save so the append position always matches flash.
+    let plan = scan_config_log(flash);
+    let base_seq = if plan.has_record { plan.seq } else { seq };
+    let new_seq = base_seq.wrapping_add(1);
+    let target = match plan.write_sector {
+        0 => CFG_SECTOR_A,
+        _ => CFG_SECTOR_B,
+    };
+    if plan.erase_before_write {
+        flash
+            .blocking_erase(target, target + ERASE_SIZE as u32)
+            .map_err(|_| ())?;
+    }
     let bytes = encode_config(cfg, new_seq);
-    flash.blocking_write(target, &bytes).map_err(|_| ())?;
+    let offset = target + (plan.write_slot * CONFIG_SLOT_SIZE) as u32;
+    flash.blocking_write(offset, &bytes).map_err(|_| ())?;
 
     // Read back and verify before reporting success.
-    let mut back = AlignedBuf([0u8; 128]);
-    flash.blocking_read(target, &mut back.0).map_err(|_| ())?;
+    let mut back = AlignedBuf([0u8; CONFIG_SLOT_SIZE]);
+    flash.blocking_read(offset, &mut back.0).map_err(|_| ())?;
     match decode_config(&back.0) {
         Some((read_back, read_seq)) if read_seq == new_seq && read_back == *cfg => Ok(new_seq),
         _ => Err(()),
