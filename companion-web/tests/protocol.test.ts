@@ -5,22 +5,36 @@ import {
   AXIS_NAMES,
   AXIS_ROLES,
   BUTTON_COUNT,
+  CALIBRATION_MIN_SPAN,
   CRSF_CHANNEL_MAX,
   CRSF_CHANNEL_MIN,
   CRSF_CHANNEL_CENTER,
   DEFAULT_AXES,
   DEFAULT_BUTTONS,
+  HISTORY_LENGTH,
+  MAPPING_PRESETS,
+  applyAxisPreset,
+  applyCalibrationToAxes,
   buildMapPayload,
+  calibrationSpan,
   cloneAxes,
   cloneButtons,
   demoFrame,
   formatCutoff,
   formatUptime,
+  historyPoint,
   isForkProto,
   latencyTone,
   neutralChannels,
+  newCalibration,
+  observeCalibration,
+  parseMapFile,
+  pushHistory,
   qualityTone,
+  serializeMapFile,
+  sparklinePoints,
   validateSettings,
+  type HistoryPoint,
 } from "../src/protocol.ts";
 import type { AxisMapping, ButtonMapping } from "../src/types.ts";
 
@@ -270,4 +284,192 @@ test("demoFrame emits a complete fork-shaped status with channels", () => {
   const later = demoFrame(2500, 625);
   assert.notDeepEqual(later.channels, f.channels);
   assert.equal(later.status.uptime_ms, 2500);
+});
+
+test("axis presets remap channels in HID order without touching calibration", () => {
+  assert.deepEqual(
+    MAPPING_PRESETS.map((p) => p.id),
+    ["aetr", "taer"],
+  );
+  assert.deepEqual(applyAxisPreset(DEFAULT_AXES, "aetr").map((a) => a.ch), [0, 1, 2, 3, 4, 5]);
+  const src: AxisMapping[] = cloneAxes(DEFAULT_AXES).map((a, i) => ({
+    ...a,
+    min: 200 + i,
+    max: 1700 + i,
+    invert: i % 2 === 1,
+  }));
+  const taer = applyAxisPreset(src, "taer");
+  assert.deepEqual(
+    taer.map((a) => a.ch),
+    [1, 2, 0, 3, 4, 5],
+  );
+  taer.forEach((a, i) => {
+    assert.equal(a.min, src[i].min);
+    assert.equal(a.max, src[i].max);
+    assert.equal(a.invert, src[i].invert);
+  });
+  assert.deepEqual(
+    src.map((a) => a.ch),
+    [0, 1, 2, 3, 4, 5],
+    "source must not be mutated",
+  );
+  const unknown = applyAxisPreset(src, "nope");
+  assert.deepEqual(
+    unknown.map((a) => a.ch),
+    [0, 1, 2, 3, 4, 5],
+  );
+  assert.notEqual(unknown, src);
+});
+
+test("calibration captures live extremes only for mapped axis channels", () => {
+  const axes = cloneAxes(DEFAULT_AXES);
+  axes[2] = { ...axes[2], ch: 9 }; // Throttle on CH10 (index 9)
+  let cal = newCalibration();
+  assert.equal(cal.samples, 0);
+  assert.equal(calibrationSpan(cal, 0), 0);
+
+  cal = observeCalibration(cal, neutralChannels(), axes); // all 992
+  assert.equal(cal.samples, 1);
+  assert.deepEqual(cal.min.slice(0, AXIS_COUNT), [992, 992, 992, 992, 992, 992]);
+  assert.deepEqual(cal.max.slice(0, AXIS_COUNT), [992, 992, 992, 992, 992, 992]);
+
+  const ch = neutralChannels();
+  ch[0] = 172;
+  ch[1] = 1811;
+  ch[2] = 992;
+  ch[3] = 2047;
+  ch[4] = 0;
+  ch[5] = 1500;
+  ch[9] = 900;
+  cal = observeCalibration(cal, ch, axes);
+  assert.equal(cal.samples, 2);
+  assert.deepEqual(cal.min.slice(0, AXIS_COUNT), [172, 992, 900, 992, 0, 992]);
+  assert.deepEqual(cal.max.slice(0, AXIS_COUNT), [992, 1811, 992, 2047, 992, 1500]);
+  assert.equal(calibrationSpan(cal, 0), 820);
+  assert.equal(calibrationSpan(cal, 2), 92);
+
+  // Values beyond 0..2047 are clamped to the calibration limits.
+  const big = observeCalibration(
+    newCalibration(),
+    [5000, -3, 992, 992, 992, 992, 992, 992, 992, 992, 992, 992, 992, 992, 992, 992],
+    axes,
+  );
+  assert.equal(big.min[0], 2047);
+  assert.equal(big.max[1], 0);
+});
+
+test("applyCalibrationToAxes updates moved axes and skips the rest", () => {
+  const axes = cloneAxes(DEFAULT_AXES).map((a, i) => ({
+    ...a,
+    min: 150 + i,
+    max: 1900 - i,
+  }));
+  let cal = newCalibration();
+  const before = neutralChannels();
+  const after = neutralChannels();
+  after[0] = 100; // X (CH1): 992 -> 100, span 892
+  after[2] = 992 + CALIBRATION_MIN_SPAN - 1; // Z (CH3): span 63 < 64 -> skipped
+  after[4] = 2047; // RY (CH5): span 1055
+  cal = observeCalibration(cal, before, axes);
+  cal = observeCalibration(cal, after, axes);
+
+  const res = applyCalibrationToAxes(axes, cal);
+  assert.deepEqual(res.applied, [0, 4]);
+  assert.deepEqual(res.skipped, [1, 2, 3, 5]);
+  assert.deepEqual([res.axes[0].min, res.axes[0].max], [100, 992]);
+  assert.deepEqual([res.axes[4].min, res.axes[4].max], [992, 2047]);
+  assert.equal(res.axes[2].min, axes[2].min);
+  assert.equal(res.axes[2].max, axes[2].max);
+  assert.deepEqual(buildMapPayload(res.axes, DEFAULT_BUTTONS).errors, []);
+
+  // Empty calibration: nothing applied.
+  assert.deepEqual(applyCalibrationToAxes(axes, newCalibration()).applied, []);
+  // A lower threshold accepts the 63-count axis as well.
+  const loose = applyCalibrationToAxes(axes, cal, 60);
+  assert.deepEqual(loose.applied, [0, 2, 4]);
+  assert.deepEqual(loose.skipped, [1, 3, 5]);
+});
+
+test("map export/import round-trips and validates files", () => {
+  const ax = cloneAxes(DEFAULT_AXES);
+  ax[0] = { ch: 3, min: 150, max: 1900, invert: true };
+  ax[5] = { ch: 2, min: 0, max: 2047, invert: false };
+  const btn = cloneButtons(DEFAULT_BUTTONS);
+  btn[0] = { idx: 0, ch: 15, th: 900 };
+  btn[15] = { idx: 15, ch: 1, th: 1900 };
+
+  const text = serializeMapFile(ax, btn);
+  assert.ok(text.includes('"type": "map"'));
+  assert.ok(text.includes("\n  "));
+  const back = parseMapFile(text);
+  assert.deepEqual(back.errors, []);
+  assert.deepEqual(back.axes, ax);
+  assert.deepEqual(back.buttons, btn);
+  // The "type" field is optional (hand-written files work too).
+  assert.deepEqual(parseMapFile(JSON.stringify({ axes: ax, buttons: btn })).axes, ax);
+
+  assert.ok(parseMapFile("not json").errors.length > 0);
+  assert.ok(parseMapFile("").errors.length > 0);
+  assert.ok(parseMapFile("[]").errors.length > 0);
+  assert.ok(parseMapFile(JSON.stringify({ type: "status", axes: ax, buttons: btn })).errors.length > 0);
+  assert.ok(
+    parseMapFile(JSON.stringify({ type: "map", axes: ax.slice(0, 5), buttons: btn })).errors.length > 0,
+  );
+  assert.ok(
+    parseMapFile(JSON.stringify({ type: "map", axes: ax, buttons: btn.slice(0, 15) })).errors.length > 0,
+  );
+
+  const clone = () => JSON.parse(JSON.stringify({ type: "map", axes: ax, buttons: btn }));
+  const badCh = clone();
+  badCh.axes[0].ch = "3";
+  assert.ok(parseMapFile(JSON.stringify(badCh)).errors.some((e) => /Axis 1: "ch" must be a number/.test(e)));
+  const badInv = clone();
+  badInv.axes[1].invert = 1;
+  assert.ok(parseMapFile(JSON.stringify(badInv)).errors.some((e) => /invert/.test(e)));
+  const badTh = clone();
+  badTh.buttons[2].th = "1500";
+  assert.ok(parseMapFile(JSON.stringify(badTh)).errors.some((e) => /Button 3: "th"/.test(e)));
+  const badChannel = clone();
+  badChannel.axes[0].ch = 16;
+  assert.ok(
+    parseMapFile(JSON.stringify(badChannel)).errors.some((e) => /channel must be an integer 0–15/.test(e)),
+  );
+  const badRange = clone();
+  badRange.buttons[0].th = 800;
+  assert.ok(
+    parseMapFile(JSON.stringify(badRange)).errors.some((e) =>
+      /threshold must be an integer 900–1900/.test(e),
+    ),
+  );
+});
+
+test("history keeps the newest samples and sparkline geometry inverts values", () => {
+  const st = demoFrame(500, 10).status;
+  const point = historyPoint(st);
+  assert.equal(point.lq, st.link_quality_pct);
+  assert.equal(point.rfLq, st.rf_lq_pct);
+  assert.equal(point.rssi, st.rf_uplink_rssi_dbm);
+  assert.equal(point.jitterUs, st.hid_jitter_max_us);
+
+  let history: HistoryPoint[] = [];
+  for (let i = 0; i < HISTORY_LENGTH + 5; i++) {
+    history = pushHistory(history, { lq: i, rfLq: i, rssi: -i, jitterUs: i * 100 });
+  }
+  assert.equal(history.length, HISTORY_LENGTH);
+  assert.equal(history[0].lq, 5);
+  assert.equal(history[history.length - 1].lq, HISTORY_LENGTH + 4);
+  const before = history;
+  const after = pushHistory(history, { lq: 999, rfLq: 0, rssi: 0, jitterUs: 0 });
+  assert.notEqual(after, before);
+  assert.equal(before[before.length - 1].lq, HISTORY_LENGTH + 4);
+
+  assert.equal(sparklinePoints([]), "");
+  // Single value sits in the horizontal middle at mid height (200x36, pad 3 -> y = 18).
+  assert.equal(sparklinePoints([5]), "100.0,18.0");
+  // Higher value -> smaller y (SVG y grows downwards).
+  assert.deepEqual(sparklinePoints([0, 10], 200, 36, 3).split(" "), ["3.0,33.0", "197.0,3.0"]);
+  // Constant series does not divide by zero and stays centred.
+  const flat = sparklinePoints([7, 7, 7]).split(" ");
+  assert.equal(flat.length, 3);
+  assert.ok(flat.every((p) => p.endsWith(",18.0")));
 });

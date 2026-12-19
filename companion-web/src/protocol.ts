@@ -258,3 +258,274 @@ export function demoFrame(elapsedMs: number, tick: number): DemoFrame {
   };
   return { status, channels };
 }
+
+// ---------------------------------------------------------------------------
+// Mapping presets
+// ---------------------------------------------------------------------------
+
+export interface MappingPreset {
+  id: string;
+  name: string;
+  description: string;
+  /** Axis channel indices in HID axis order X, Y, Z, RX, RY, RZ. */
+  axes: number[];
+}
+
+/** Common RC channel orders mapped onto the HID axes X/Y/Z/RX/RY/RZ. */
+export const MAPPING_PRESETS: MappingPreset[] = [
+  {
+    id: "aetr",
+    name: "AETR (Betaflight / ELRS)",
+    description:
+      "CH1 Roll, CH2 Pitch, CH3 Throttle, CH4 Yaw, CH5 AUX1, CH6 AUX2 — Betaflight / ExpressLRS default.",
+    axes: [0, 1, 2, 3, 4, 5],
+  },
+  {
+    id: "taer",
+    name: "TAER (Spektrum / FrSky)",
+    description:
+      "CH1 Throttle, CH2 Roll, CH3 Pitch, CH4 Yaw, CH5 AUX1, CH6 AUX2 — Spektrum / FrSky channel order.",
+    axes: [1, 2, 0, 3, 4, 5],
+  },
+];
+
+/** Copy of `axes` with the preset's channel numbers on the 6 axes; calibration and buttons are untouched. */
+export function applyAxisPreset(axes: AxisMapping[], presetId: string): AxisMapping[] {
+  const base = cloneAxes(axes);
+  const preset = MAPPING_PRESETS.find((p) => p.id === presetId);
+  if (!preset) return base;
+  return base.map((a, i) => ({ ...a, ch: preset.axes[i] ?? a.ch }));
+}
+
+// ---------------------------------------------------------------------------
+// Calibration wizard (capture live raw channel extremes per axis)
+// ---------------------------------------------------------------------------
+
+/** Minimum captured max-min span (raw counts) for an axis to be considered calibrated. */
+export const CALIBRATION_MIN_SPAN = 64;
+
+export interface Calibration {
+  /** Captured minimum per axis (raw counts, HID axis order). */
+  min: number[];
+  /** Captured maximum per axis. */
+  max: number[];
+  /** Number of channel snapshots observed. */
+  samples: number;
+}
+
+/** Empty calibration: min/max at opposite limits so the first sample sets both. */
+export function newCalibration(): Calibration {
+  return {
+    min: new Array<number>(AXIS_COUNT).fill(AXIS_LIMIT_MAX),
+    max: new Array<number>(AXIS_COUNT).fill(AXIS_LIMIT_MIN),
+    samples: 0,
+  };
+}
+
+/** Fold one live channel snapshot into the captured min/max of each mapped axis channel. */
+export function observeCalibration(
+  cal: Calibration,
+  channels: number[],
+  axes: AxisMapping[],
+): Calibration {
+  const min = cal.min.slice(0, AXIS_COUNT);
+  const max = cal.max.slice(0, AXIS_COUNT);
+  while (min.length < AXIS_COUNT) min.push(AXIS_LIMIT_MAX);
+  while (max.length < AXIS_COUNT) max.push(AXIS_LIMIT_MIN);
+  for (let i = 0; i < AXIS_COUNT; i++) {
+    const chIdx = axes[i]?.ch ?? i;
+    const raw = channels[chIdx];
+    if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
+    const v = clampNumber(Math.round(raw), AXIS_LIMIT_MIN, AXIS_LIMIT_MAX);
+    if (v < min[i]) min[i] = v;
+    if (v > max[i]) max[i] = v;
+  }
+  return { min, max, samples: cal.samples + 1 };
+}
+
+export function calibrationSpan(cal: Calibration, axisIndex: number): number {
+  const lo = cal.min[axisIndex] ?? AXIS_LIMIT_MAX;
+  const hi = cal.max[axisIndex] ?? AXIS_LIMIT_MIN;
+  return cal.samples > 0 ? Math.max(0, hi - lo) : 0;
+}
+
+export interface CalibrationApplyResult {
+  axes: AxisMapping[];
+  /** Axis indices whose calibration was updated. */
+  applied: number[];
+  /** Axis indices skipped because they did not move enough (or no samples). */
+  skipped: number[];
+}
+
+/**
+ * Write captured min/max into the editor for axes that moved at least
+ * `minSpan` counts; untouched axes keep their current calibration. Resulting
+ * values always satisfy 0 <= min < max <= 2047 so `app set map` accepts them.
+ */
+export function applyCalibrationToAxes(
+  axes: AxisMapping[],
+  cal: Calibration,
+  minSpan = CALIBRATION_MIN_SPAN,
+): CalibrationApplyResult {
+  const base = cloneAxes(axes);
+  const applied: number[] = [];
+  const skipped: number[] = [];
+  const next = base.map((a, i) => {
+    const span = calibrationSpan(cal, i);
+    if (cal.samples === 0 || span < minSpan) {
+      skipped.push(i);
+      return a;
+    }
+    applied.push(i);
+    const min = clampNumber(Math.round(cal.min[i]), AXIS_LIMIT_MIN, AXIS_LIMIT_MAX);
+    const max = clampNumber(Math.round(cal.max[i]), AXIS_LIMIT_MIN, AXIS_LIMIT_MAX);
+    return { ...a, min, max };
+  });
+  return { axes: next, applied, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// Map import / export (same shape as the `app get map` reply)
+// ---------------------------------------------------------------------------
+
+/** Pretty JSON for download: `{"type":"map","axes":[...],"buttons":[...]}`. */
+export function serializeMapFile(axes: AxisMapping[], buttons: ButtonMapping[]): string {
+  return JSON.stringify(
+    { type: "map", axes: cloneAxes(axes), buttons: cloneButtons(buttons) },
+    null,
+    2,
+  );
+}
+
+export interface MapFileResult {
+  axes: AxisMapping[];
+  buttons: ButtonMapping[];
+  errors: string[];
+}
+
+/** Parse an exported/imported map file and validate it with the firmware rules. */
+export function parseMapFile(text: string): MapFileResult {
+  const fallback = { axes: cloneAxes(DEFAULT_AXES), buttons: cloneButtons(DEFAULT_BUTTONS), errors: [] as string[] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    return {
+      ...fallback,
+      errors: [`Invalid JSON: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ...fallback, errors: ["Map file must be a JSON object like the output of app get map."] };
+  }
+  const obj = parsed as { type?: unknown; axes?: unknown; buttons?: unknown };
+  if (obj.type !== undefined && obj.type !== "map") {
+    return { ...fallback, errors: [`Unsupported file type ${JSON.stringify(obj.type)} (expected "map").`] };
+  }
+  if (!Array.isArray(obj.axes) || !Array.isArray(obj.buttons)) {
+    return {
+      ...fallback,
+      errors: ['Map file needs "axes" (6 entries) and "buttons" (16 entries) arrays.'],
+    };
+  }
+  if (obj.axes.length !== AXIS_COUNT || obj.buttons.length !== BUTTON_COUNT) {
+    return {
+      ...fallback,
+      errors: [`Map file must contain exactly ${AXIS_COUNT} axes and ${BUTTON_COUNT} buttons.`],
+    };
+  }
+  const errors: string[] = [];
+  obj.axes.forEach((raw, i) => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push(`Axis ${i + 1}: expected an object with ch/min/max/invert.`);
+      return;
+    }
+    const rec = raw as Record<string, unknown>;
+    for (const key of ["ch", "min", "max"]) {
+      if (rec[key] !== undefined && typeof rec[key] !== "number") {
+        errors.push(`Axis ${i + 1}: "${key}" must be a number.`);
+      }
+    }
+    if (rec.invert !== undefined && typeof rec.invert !== "boolean") {
+      errors.push(`Axis ${i + 1}: "invert" must be true or false.`);
+    }
+  });
+  obj.buttons.forEach((raw, i) => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push(`Button ${i + 1}: expected an object with ch/th.`);
+      return;
+    }
+    const rec = raw as Record<string, unknown>;
+    for (const key of ["ch", "th"]) {
+      if (rec[key] !== undefined && typeof rec[key] !== "number") {
+        errors.push(`Button ${i + 1}: "${key}" must be a number.`);
+      }
+    }
+  });
+  if (errors.length > 0) {
+    return { axes: cloneAxes(DEFAULT_AXES), buttons: cloneButtons(DEFAULT_BUTTONS), errors };
+  }
+  const axes = cloneAxes(obj.axes as AxisMapping[]);
+  const buttons = cloneButtons(obj.buttons as ButtonMapping[]);
+  const { errors: rangeErrors } = buildMapPayload(axes, buttons);
+  if (rangeErrors.length > 0) {
+    return { axes, buttons, errors: rangeErrors };
+  }
+  return { axes, buttons, errors: [] };
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry history + sparkline geometry
+// ---------------------------------------------------------------------------
+
+/** Number of recent telemetry samples kept for the sparkline charts. */
+export const HISTORY_LENGTH = 90;
+
+export interface HistoryPoint {
+  lq: number;
+  rfLq: number;
+  rssi: number;
+  jitterUs: number;
+}
+
+export function historyPoint(st: DeviceStatus): HistoryPoint {
+  return {
+    lq: Number(st.link_quality_pct ?? 0),
+    rfLq: Number(st.rf_lq_pct ?? 0),
+    rssi: Number(st.rf_uplink_rssi_dbm ?? 0),
+    jitterUs: Number(st.hid_jitter_max_us ?? 0),
+  };
+}
+
+/** Append a sample, keeping at most the newest `HISTORY_LENGTH` points. */
+export function pushHistory(history: HistoryPoint[], point: HistoryPoint): HistoryPoint[] {
+  const next =
+    history.length >= HISTORY_LENGTH
+      ? history.slice(history.length - HISTORY_LENGTH + 1)
+      : history.slice();
+  next.push(point);
+  return next;
+}
+
+/** SVG polyline points for `values` inside `width` x `height` (y inverted, auto-scaled). */
+export function sparklinePoints(values: number[], width = 200, height = 36, pad = 3): string {
+  if (values.length === 0) return "";
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (finite.length === 0) return "";
+  let min = Math.min(...finite);
+  let max = Math.max(...finite);
+  if (min === max) {
+    min -= 1;
+    max += 1;
+  }
+  const usableH = height - pad * 2;
+  const denom = values.length > 1 ? values.length - 1 : 1;
+  return values
+    .map((v, i) => {
+      const x = values.length > 1 ? pad + (i * (width - pad * 2)) / denom : width / 2;
+      const value = Number.isFinite(v) ? v : min;
+      const y = pad + (1 - (value - min) / (max - min)) * usableH;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+}

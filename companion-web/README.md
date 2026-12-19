@@ -21,9 +21,15 @@ demo mode (`?demo=1`) simulates a device without hardware.
   counters, free memory) plus the fork extras (`packets`, `hid_hz`,
   `hid_jitter_max_us`, `hid_missed_ticks`), with `link_quality_pct` and
   RF-stat freshness formulas matching the firmware.
+- **Telemetry history**: sparklines for link quality, RF LQ, RSSI and HID
+  jitter (last 90 telemetry samples) with current/min/max values.
 - **Live preview**: gamepad schematic driven by the mapped channels (left
-  stick = Yaw/Throttle, right stick = Roll/Pitch, AUX1/AUX2 bars) and 16
-  channel bars.
+  stick = Yaw/Throttle, right stick = Roll/Pitch, AUX1/AUX2 bars) with a
+  **Mode 2 / Mode 1** stick-layout selector, plus 16 channel bars.
+- **HID output test (Gamepad API)**: lists controllers visible to
+  `navigator.getGamepads()` (i.e. the Windows HID gamepad built from the
+  Pico's reports), showing live axis values, pressed buttons and the device
+  name, to verify the HID output end to end without external tools.
 - **Filters & device** (fork):
   - PT1 smoothing on/off and cutoff 0.1–1000 Hz (`app set smoothing`,
     `app set cutoff`, saved with `app save`);
@@ -40,6 +46,18 @@ demo mode (`?demo=1`) simulates a device without hardware.
   `app set map <json>` command (auto-saved by the device). `Reload from
   device` sends `app get map`; `Reset axes/buttons to defaults` sends
   `app set defaults`.
+  - **Axis presets**: `AETR (Betaflight / ELRS)` and `TAER (Spektrum / FrSky)`
+    set the six axis channels in the editor (calibration and buttons kept);
+    click Apply mapping to save.
+  - **Calibration wizard**: Start captures the live raw extremes of each
+    mapped axis channel while sticks/sliders/switches are moved through their
+    range; `Use captured values` writes min/max into the editor for axes that
+    moved at least 64 counts and leaves the others unchanged.
+  - **Export JSON / Import JSON**: download the editor mapping as
+    `crsf-gamepad-map.json` (`{"type":"map","axes":[...],"buttons":[...]}`, the
+    same shape as the `app get map` reply) or load such a file back into the
+    editor; imported files are validated with the firmware rules (field types
+    and ranges). Both act on the editor only — click Apply mapping to persist.
 - **Logs & console**: timestamped log (non-telemetry replies, acks, device
   errors, text lines), raw CLI input, clear / autoscroll.
 
@@ -71,30 +89,33 @@ Requirements: Node.js 20.19+ (tested with 24), npm.
 cd companion-web
 npm ci                 # install dependencies
 npm run dev            # dev server on http://127.0.0.1:5173
-npm test               # node --test: protocol + serial service tests (17)
+npm test               # node --test: protocol + serial service tests (22)
 npm run build          # tsc + vite build -> dist/index.html (single file)
 npm run preview        # serve the production build locally
 ```
 
 `npm run build` inlines JavaScript and CSS into one self-contained
-`dist/index.html` (`vite-plugin-singlefile`), ~182 kB (59 kB gzip).
+`dist/index.html` (`vite-plugin-singlefile`), ~199 kB (63 kB gzip).
 A copy of the latest build is kept at `companion-app.html` for opening
 directly. The README screenshot (`../docs/images/companion-web.png`) is a
-headless Chromium capture of `dist/index.html?demo=1` at 1440 px width,
-cropped to the telemetry, live preview and channels sections.
+headless Chromium capture of `dist/index.html?demo=1` at 1440 px width.
 
 Structure:
 
 ```
 src/
-  App.tsx             connection, protocol actions, layout
-  serialService.ts    Web Serial line reader, prompt stripping, sendAndWait
-  protocol.ts         defaults, map/settings validation, formatting, demo frame
-  MappingEditor.tsx   axes/buttons editor
-  TelemetryPanel.tsx  telemetry metric cards
-  GamepadSvg.tsx      live gamepad preview
-  types.ts            status/map/ack/error message types
-tests/                Node tests (protocol.test.ts, serialService.test.ts)
+  App.tsx              connection, protocol actions, calibration/history state, layout
+  serialService.ts     Web Serial line reader, prompt stripping, sendAndWait
+  protocol.ts          defaults, validation, presets, calibration math, map file
+                       import/export, history + sparkline geometry, demo frame
+  MappingEditor.tsx    axes/buttons editor, presets, JSON import/export
+  CalibrationWizard.tsx live min/max capture table
+  TelemetryPanel.tsx   telemetry metric cards
+  TelemetryHistory.tsx sparkline history (LQ, RF LQ, RSSI, HID jitter)
+  GamepadTester.tsx    Gamepad API HID output test
+  GamepadSvg.tsx       live gamepad preview (Mode 2 / Mode 1 layouts)
+  types.ts             status/map/ack/error message types
+tests/                 Node tests (protocol.test.ts, serialService.test.ts)
 ```
 
 ## Running and hosting

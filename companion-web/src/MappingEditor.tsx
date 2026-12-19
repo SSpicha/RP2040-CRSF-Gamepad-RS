@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import type { AxisMapping, ButtonMapping } from "./types";
 import {
   AXIS_COUNT,
@@ -11,6 +11,8 @@ import {
   BUTTON_TH_MIN,
   CRSF_CHANNEL_MAX,
   CRSF_CHANNEL_MIN,
+  MAPPING_PRESETS,
+  serializeMapFile,
 } from "./protocol";
 
 interface MappingEditorProps {
@@ -27,6 +29,10 @@ interface MappingEditorProps {
   onApply: () => void;
   onReload: () => void;
   onDefaults: () => void;
+  /** Apply an axis channel preset in the editor (calibration and buttons kept). */
+  onPreset: (presetId: string) => void;
+  /** Import an exported/`app get map` JSON file into the editor. */
+  onImportText: (text: string) => void;
 }
 
 /**
@@ -48,7 +54,11 @@ export const MappingEditor: React.FC<MappingEditorProps> = ({
   onApply,
   onReload,
   onDefaults,
+  onPreset,
+  onImportText,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const updateAxis = (i: number, patch: Partial<AxisMapping>) => {
     const next = axes.map((a, idx) => (idx === i ? { ...a, ...patch } : { ...a }));
     onAxesChange(next);
@@ -59,8 +69,48 @@ export const MappingEditor: React.FC<MappingEditorProps> = ({
     onButtonsChange(next);
   };
 
+  const exportMap = () => {
+    const text = serializeMapFile(axes, buttons);
+    const blob = new Blob([text], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "crsf-gamepad-map.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const importMapFile = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // allow picking the same file again
+    if (!file) return;
+    void file
+      .text()
+      .then((text) => onImportText(text))
+      .catch(() => onImportText(""));
+  };
+
   return (
     <div className="mapping">
+      <div className="presetRow">
+        <span className="presetLabel">Axis presets:</span>
+        {MAPPING_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => onPreset(preset.id)}
+            title={`${preset.description} Updates the editor only; click Apply mapping to save.`}
+          >
+            {preset.name}
+          </button>
+        ))}
+        <span className="hint">
+          Presets set the 6 axis channels in the editor (calibration and buttons are kept); click{" "}
+          <strong>Apply mapping</strong> to save.
+        </span>
+      </div>
       <div className="mappingCols">
         <div>
           <h3>Axes</h3>
@@ -214,10 +264,34 @@ export const MappingEditor: React.FC<MappingEditorProps> = ({
         <button type="button" onClick={onDefaults} disabled={!canSend || busy}>
           Reset axes/buttons to defaults
         </button>
+        <button
+          type="button"
+          onClick={exportMap}
+          title="Download the current editor mapping as crsf-gamepad-map.json"
+        >
+          Export JSON
+        </button>
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          title="Load a map JSON file (export format or the app get map reply) into the editor"
+        >
+          Import JSON
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="application/json,.json"
+          onChange={importMapFile}
+          style={{ display: "none" }}
+          aria-label="Import map JSON file"
+        />
       </div>
       <p className="hint">
         Apply sends one <code>app set map</code> command; the device validates the map, applies it live and
         saves it immediately (auto-save). Calibration is stored in raw CRSF counts (172..1811 default).
+        Export/Import work on the editor state only; click <strong>Apply mapping</strong> to write it to the
+        device.
       </p>
     </div>
   );

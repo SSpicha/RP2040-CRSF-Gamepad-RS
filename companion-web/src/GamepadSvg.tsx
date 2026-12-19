@@ -9,6 +9,8 @@ interface SvgProps {
   buttons: boolean[];
   /** Firmware deadband in raw CRSF counts (default 4, like the fork default). */
   deadband?: number;
+  /** Radio stick layout for the schematic preview: 2 = throttle left, 1 = throttle right. */
+  stickMode?: 1 | 2;
 }
 
 const btnPositions = [
@@ -83,7 +85,13 @@ export function scaledTrigger(channels: number[], axisMap: AxisMapping[], idx: n
   return mapping.invert ? 1 - clamped : clamped;
 }
 
-export const GamepadSvg: React.FC<SvgProps> = ({ channels, axisMap, buttons, deadband = 4 }) => {
+export const GamepadSvg: React.FC<SvgProps> = ({
+  channels,
+  axisMap,
+  buttons,
+  deadband = 4,
+  stickMode = 2,
+}) => {
   const roll = scaledAxis(channels, axisMap, 0, deadband);
   const pitch = scaledAxis(channels, axisMap, 1, deadband);
   const throttle = scaledAxis(channels, axisMap, 2, deadband);
@@ -91,11 +99,14 @@ export const GamepadSvg: React.FC<SvgProps> = ({ channels, axisMap, buttons, dea
   const aux1 = scaledTrigger(channels, axisMap, 4);
   const aux2 = scaledTrigger(channels, axisMap, 5);
 
-  // RC-style layout: left stick = Yaw/Throttle, right stick = Roll/Pitch.
+  // RC stick layout: Mode 2 = left stick Yaw/Throttle, right stick Roll/Pitch;
+  // Mode 1 = left stick Yaw/Pitch, right stick Roll/Throttle.
   const lx = yaw;
-  const ly = throttle;
+  const ly = stickMode === 1 ? pitch : throttle;
   const rx = roll;
-  const ry = pitch;
+  const ry = stickMode === 1 ? throttle : pitch;
+  const leftVertical = stickMode === 1 ? "Pitch" : "Throttle";
+  const rightVertical = stickMode === 1 ? "Throttle" : "Pitch";
 
   return (
     <div className="gamepadPreview">
@@ -169,10 +180,10 @@ export const GamepadSvg: React.FC<SvgProps> = ({ channels, axisMap, buttons, dea
         ))}
 
         <text x={L_STICK_X} y="120" textAnchor="middle" fill="#aaa" fontSize="7" opacity="0.85">
-          LS: Yaw / Throttle
+          LS: Yaw / {leftVertical}
         </text>
         <text x={R_STICK_X} y="120" textAnchor="middle" fill="#aaa" fontSize="7" opacity="0.85">
-          RS: Roll / Pitch
+          RS: Roll / {rightVertical}
         </text>
       </svg>
       <div className="gamepadFooter">

@@ -66,7 +66,7 @@ same time. Receiver: `TX → GP1`; USB-UART adapter: `TX → GP1`, `RX ← GP0`.
 
 ![RP2040 CRSF Companion in demo mode: telemetry cards, gamepad preview and channel bars](docs/images/companion-web.png)
 
-*Web companion in demo mode (`?demo=1`) — live telemetry, gamepad preview and channels.*
+*Web companion in demo mode (`?demo=1`) — live telemetry with history sparklines, gamepad preview with stick-mode toggle and channels.*
 
 **Hosted (HTTPS):** <https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/> —
 open it in desktop Chrome/Edge, click **Connect** and pick the Pico's COM port.
@@ -75,14 +75,18 @@ for a simulated device without hardware.
 
 You can also open `companion-app.html` from Releases or the repository
 locally, or run the dev server (Web Serial needs `https://` or `localhost`).
-The app is one static HTML file; the Pages workflow deploys
-`companion-web/dist` on every change under `companion-web/`.
+Besides live telemetry, gamepad preview and the mapping editor, the app has a
+calibration wizard (capture raw stick extremes), AETR/TAER axis presets,
+mapping JSON export/import, telemetry history sparklines, a Mode 2 / Mode 1
+preview toggle and a HID output test via the browser Gamepad API. The app is
+one static HTML file; the Pages workflow deploys `companion-web/dist` on every
+change under `companion-web/`.
 
 ```powershell
 cd companion-web
 npm ci                # Node 20.19+ (tested on Node 24)
 npm run dev           # http://127.0.0.1:5173
-npm test              # 17 Node tests
+npm test              # 22 Node tests
 npm run build         # -> dist/index.html (single file)
 ```
 
@@ -129,7 +133,7 @@ Hardware harness (Pico + USB-UART adapter on COM12, wiring above):
 python tools\crsf_debug.py --sim COMx      # 182 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 182/182 harness checks, 48/48 host unit tests, 17/17
+Latest verified state: 182/182 harness checks, 48/48 host unit tests, 22/22
 companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
 valid, HID 1000 Hz, 0 missed ticks). Pushing a `v*` tag runs the release
 workflow, which rebuilds `firmware.uf2` and `companion-app.html`, writes

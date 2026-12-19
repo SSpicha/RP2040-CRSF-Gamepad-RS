@@ -11,23 +11,37 @@ import type {
   OkPayload,
   ProtoPayload,
 } from "./types";
+import { CalibrationWizard } from "./CalibrationWizard";
 import { GamepadSvg } from "./GamepadSvg";
+import { GamepadTester } from "./GamepadTester";
 import { MappingEditor } from "./MappingEditor";
+import { TelemetryHistory } from "./TelemetryHistory";
 import { TelemetryPanel } from "./TelemetryPanel";
 import {
+  AXIS_NAMES,
   CRSF_CHANNEL_MAX,
   CRSF_CHANNEL_MIN,
   DEFAULT_AXES,
   DEFAULT_BUTTONS,
+  MAPPING_PRESETS,
+  applyAxisPreset,
+  applyCalibrationToAxes,
   buildMapPayload,
   clampNumber,
   cloneAxes,
   cloneButtons,
   demoFrame,
   formatCutoff,
+  historyPoint,
   isForkProto,
   neutralChannels,
+  newCalibration,
+  observeCalibration,
+  parseMapFile,
+  pushHistory,
   validateSettings,
+  type Calibration,
+  type HistoryPoint,
 } from "./protocol";
 
 const MAX_LOG_LINES = 200;
@@ -64,6 +78,14 @@ export function App() {
   const [buttonMap, setButtonMap] = useState<ButtonMapping[]>(() => cloneButtons(DEFAULT_BUTTONS));
   const [mapErrors, setMapErrors] = useState<string[]>([]);
 
+  // Calibration wizard: mutable ref updated at telemetry rate, state mirrors
+  // it for rendering.
+  const [calibration, setCalibration] = useState<Calibration | null>(null);
+  const calibrationRef = useRef<Calibration | null>(null);
+  const axisMapRef = useRef(axisMap);
+  const [history, setHistory] = useState<HistoryPoint[]>([]);
+  const [stickMode, setStickMode] = useState<1 | 2>(2);
+
   const [draftSmoothing, setDraftSmoothing] = useState(false);
   const [draftCutoff, setDraftCutoff] = useState("50.0");
   const [draftDeadband, setDraftDeadband] = useState("4");
@@ -95,6 +117,10 @@ export function App() {
     setMapErrors([]);
   }, []);
 
+  const recordStatus = useCallback((st: DeviceStatus) => {
+    setHistory((prev) => pushHistory(prev, historyPoint(st)));
+  }, []);
+
   const onMessage = useCallback(
     (msg: IncomingMessage) => {
       switch (msg.type) {
@@ -104,6 +130,7 @@ export function App() {
           if (Array.isArray(st.channels) && st.channels.length === 16) {
             setChannels(st.channels);
           }
+          recordStatus(st);
           syncSettingsDrafts(st);
           break;
         }
@@ -144,7 +171,7 @@ export function App() {
         }
       }
     },
-    [appendLog, applyMapState, syncSettingsDrafts],
+    [appendLog, applyMapState, recordStatus, syncSettingsDrafts],
   );
 
   const disconnectInternal = useCallback(
@@ -171,6 +198,9 @@ export function App() {
       setProtoVersion(null);
       setConnectionError(null);
       settingsDirtyRef.current = false;
+      calibrationRef.current = null;
+      setCalibration(null);
+      setHistory([]);
       if (!silent) appendLog("Disconnected");
     },
     [appendLog],
@@ -184,6 +214,9 @@ export function App() {
     setProtoVersion(null);
     setStatus(null);
     settingsDirtyRef.current = false;
+    calibrationRef.current = null;
+    setCalibration(null);
+    setHistory([]);
     const svc = serialRef.current;
     try {
       await svc.connect(115200);
@@ -198,6 +231,9 @@ export function App() {
         setChannels(neutralChannels());
         setProtoVersion(null);
         settingsDirtyRef.current = false;
+        calibrationRef.current = null;
+        setCalibration(null);
+        setHistory([]);
         void svc.disconnect().catch(() => {});
       };
       void svc
@@ -359,6 +395,74 @@ export function App() {
     });
   };
 
+  // ---- calibration wizard (editor-side: captured min/max -> axisMap) ----
+
+  const stopCalibration = () => {
+    calibrationRef.current = null;
+    setCalibration(null);
+  };
+
+  const startCalibration = () => {
+    const cal = newCalibration();
+    calibrationRef.current = cal;
+    setCalibration(cal);
+    setActionMessage({
+      kind: "info",
+      text: "Calibration started: move every axis channel through its full range, then click Use captured values.",
+    });
+  };
+
+  const cancelCalibration = () => {
+    stopCalibration();
+    setActionMessage(null);
+  };
+
+  const applyCapturedCalibration = () => {
+    const cal = calibrationRef.current;
+    if (!cal) return;
+    const { axes, applied, skipped } = applyCalibrationToAxes(axisMapRef.current, cal);
+    setAxisMap(axes);
+    setMapErrors([]);
+    stopCalibration();
+    const appliedNames = applied.map((i) => AXIS_NAMES[i]).join(", ");
+    const skippedNames = skipped.map((i) => AXIS_NAMES[i]).join(", ");
+    let text = `Captured min/max written to the editor for ${applied.length} axis(es)`;
+    if (appliedNames) text += ` (${appliedNames})`;
+    if (skippedNames) text += `; unchanged (moved too little): ${skippedNames}`;
+    text += ". Review and click Apply mapping to save to the device.";
+    setActionMessage({ kind: "info", text });
+  };
+
+  // ---- mapping presets / import (editor-side) ----
+
+  const applyPreset = (presetId: string) => {
+    const preset = MAPPING_PRESETS.find((p) => p.id === presetId);
+    setAxisMap((prev) => applyAxisPreset(prev, presetId));
+    setMapErrors([]);
+    if (preset) {
+      setActionMessage({
+        kind: "info",
+        text: `Preset "${preset.name}" applied to the editor axes — click Apply mapping to save to the device.`,
+      });
+    }
+  };
+
+  const importMapText = (text: string) => {
+    const result = parseMapFile(text);
+    if (result.errors.length > 0) {
+      setMapErrors(result.errors);
+      setActionMessage({ kind: "error", text: `Map import failed: ${result.errors[0]}` });
+      return;
+    }
+    setAxisMap(result.axes);
+    setButtonMap(result.buttons);
+    setMapErrors([]);
+    setActionMessage({
+      kind: "info",
+      text: "Map imported into the editor — review it and click Apply mapping to save to the device.",
+    });
+  };
+
   const applySettings = async () => {
     const { cutoff, deadband, errors } = validateSettings(draftCutoff, draftDeadband, isFork);
     if (errors.length > 0) {
@@ -456,6 +560,9 @@ export function App() {
       setChannels(neutralChannels());
       setProtoVersion(null);
       settingsDirtyRef.current = false;
+      calibrationRef.current = null;
+      setCalibration(null);
+      setHistory([]);
       setDraftSmoothing(false);
       setDraftCutoff("50.0");
       setDraftDeadband("4");
@@ -469,6 +576,9 @@ export function App() {
     setAxisMap(cloneAxes(DEFAULT_AXES));
     setButtonMap(cloneButtons(DEFAULT_BUTTONS));
     settingsDirtyRef.current = false;
+    calibrationRef.current = null;
+    setCalibration(null);
+    setHistory([]);
     demoStartRef.current = Date.now();
     setProtoVersion(DEMO_PROTO);
     setDemoMode(true);
@@ -494,6 +604,20 @@ export function App() {
     }
   };
 
+  // Keep refs in sync for telemetry-rate handlers (calibration wizard).
+  useEffect(() => {
+    axisMapRef.current = axisMap;
+  }, [axisMap]);
+
+  // Feed live channel snapshots into the calibration wizard while it runs.
+  useEffect(() => {
+    const cal = calibrationRef.current;
+    if (!cal) return;
+    const next = observeCalibration(cal, channels, axisMapRef.current);
+    calibrationRef.current = next;
+    setCalibration(next);
+  }, [channels]);
+
   // Demo telemetry generator (also runs when the page is opened with ?demo=1).
   useEffect(() => {
     if (!demoMode) return;
@@ -502,12 +626,13 @@ export function App() {
       const frame = demoFrame(elapsed, Math.max(1, Math.floor(elapsed * 0.25)));
       setStatus(frame.status);
       setChannels(frame.channels);
+      recordStatus(frame.status);
       syncSettingsDrafts(frame.status);
     };
     apply();
     const id = window.setInterval(apply, 100);
     return () => window.clearInterval(id);
-  }, [demoMode, syncSettingsDrafts]);
+  }, [demoMode, recordStatus, syncSettingsDrafts]);
 
   // Keep-alive: if telemetry is paused/rejected for some reason, ping the
   // device instead of letting the 10 s stale watchdog drop the connection.
@@ -635,16 +760,31 @@ export function App() {
       <section className="card">
         <h2>Telemetry</h2>
         <TelemetryPanel status={status} isFork={isFork} />
+        {status && <TelemetryHistory history={history} />}
       </section>
 
       <div className="cols2">
         <section className="card">
-          <h2>Live preview</h2>
+          <div className="cardHead">
+            <h2>Live preview</h2>
+            <label className="fieldRow">
+              <span>Stick mode</span>
+              <select
+                value={stickMode}
+                onChange={(e) => setStickMode(Number(e.target.value) === 1 ? 1 : 2)}
+                title="Radio stick layout for the schematic preview"
+              >
+                <option value={2}>Mode 2 (throttle left)</option>
+                <option value={1}>Mode 1 (throttle right)</option>
+              </select>
+            </label>
+          </div>
           <GamepadSvg
             channels={channels}
             axisMap={axisMap}
             buttons={buttonStates}
             deadband={status?.deadband ?? 4}
+            stickMode={stickMode}
           />
         </section>
         <section className="card">
@@ -665,6 +805,11 @@ export function App() {
           </div>
         </section>
       </div>
+
+      <section className="card">
+        <h2>HID output test (Gamepad API)</h2>
+        <GamepadTester />
+      </section>
 
       <section className="card">
         <h2>Filters &amp; device</h2>
@@ -762,6 +907,14 @@ export function App() {
 
       <section className="card">
         <h2>Mapping</h2>
+        <CalibrationWizard
+          channels={channels}
+          axes={axisMap}
+          calibration={calibration}
+          onStart={startCalibration}
+          onCancel={cancelCalibration}
+          onApply={applyCapturedCalibration}
+        />
         <MappingEditor
           axes={axisMap}
           buttons={buttonMap}
@@ -776,6 +929,8 @@ export function App() {
           onApply={() => void applyMap()}
           onReload={() => void onReloadMap()}
           onDefaults={() => void resetMappingDefaults()}
+          onPreset={applyPreset}
+          onImportText={importMapText}
         />
       </section>
 

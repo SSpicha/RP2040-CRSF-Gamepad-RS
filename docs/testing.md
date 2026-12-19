@@ -31,20 +31,29 @@ random `serialpassthrough` command lines.
 ```powershell
 cd companion-web
 npm ci
-npm test              # 17 Node tests (node --test, TypeScript type stripping)
+npm test              # 22 Node tests (node --test, TypeScript type stripping)
 npm run build         # tsc -b + vite build -> dist/index.html (single file)
 ```
 
 - `tests/protocol.test.ts` — axis order, default/custom map payload,
   validation rules, clone helpers, fork protocol detection, settings ranges,
-  cutoff/uptime formatting, tone helpers, demo frames.
+  cutoff/uptime formatting, tone helpers, demo frames, axis presets
+  (AETR/TAER), calibration capture/apply rules, map JSON export/import
+  round-trip and rejections, telemetry history capping and sparkline
+  geometry.
 - `tests/serialService.test.ts` — newline-delimited JSON parsing, split
   chunks, `# ` prompt stripping, plain text lines, parse errors,
   `sendAndWait` matching/timeout/disconnect, `onClosed`, stale watchdog.
 
-The built single-file page was checked in Chromium: demo mode renders all
-panels (17 telemetry cards, 16 channel bars, gamepad preview, mapping editor,
-console) with no console errors, and `npm audit` reports 0 vulnerabilities.
+The built single-file page was checked in Chromium (demo mode, no console
+errors, `npm audit` reports 0 vulnerabilities): all panels render and were
+exercised in the page — 17 telemetry cards, 4 history sparklines, 16 channel
+bars, gamepad preview (Mode 2 / Mode 1 labels switch), calibration wizard
+(start → live samples → `Use captured values` writes min/max into the
+editor), TAER preset (X←CH2, Z←CH1, RX←CH4), mapping editor and console.
+The Gamepad API panel shows an explanatory placeholder when no controller is
+present; with the Pico connected it lists the Windows gamepad and its live
+axes/buttons once the controller sends input.
 
 ## Hardware simulator harness (`tools/crsf_debug.py`)
 
