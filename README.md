@@ -24,7 +24,8 @@ reboots into the bootloader without BOOTSEL.
 ## Features
 
 - **USB composite**: CDC-ACM CLI + HID gamepad (6 × 16-bit axes + 32 buttons,
-  16-byte report, no report ID), fixed 1 kHz HID tick.
+  16-byte report, no report ID), fixed 1 kHz HID tick decoupled from USB
+  writes (the host always receives the newest report).
 - **CRSF input**: in-fork framer in `crsf-core` (sync, length, CRC8 DVB-S2) for
   `RcChannelsPacked` and `LinkStatistics` (RSSI/LQ/SNR, valid 2 s). Default
   AETR mapping, 16 buttons, deadband, per-axis min/max/invert.

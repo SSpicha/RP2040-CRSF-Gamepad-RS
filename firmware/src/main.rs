@@ -5,7 +5,8 @@
 //!   * CRSF framing in `crsf-core` (RcChannelsPacked + LinkStatistics), single
 //!     writer, no mutex/timeout dance; replaces the `crsf` 2.0.1 crate, whose
 //!     parser popped 64 bytes per packet and dropped frames/stats after packet 1
-//!   * timer-driven 1 kHz HID cadence, measured jitter, protocol-correct failsafe
+//!   * timer-driven 1 kHz HID tick decoupled from USB IN writes (a sender task
+//!     always transmits the newest report), measured jitter, protocol-correct failsafe
 //!   * config (axes/buttons/deadband/PT1 smoothing) persisted in the last two flash sectors
 //!   * CLI: fork-native JSON setters (`app set ...` + `app save`) and
 //!     upstream-compatible commands (ack + auto-save): `app set map`, two/three
@@ -119,6 +120,12 @@ static CONFIG_SEQ: AtomicU32 = AtomicU32::new(0);
 static HID_HZ: AtomicU32 = AtomicU32::new(0);
 static HID_JITTER_MAX_US: AtomicU32 = AtomicU32::new(0);
 static HID_MISSED_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Latest HID report produced by the 1 kHz tick, consumed by the USB sender.
+/// Only the newest report matters: if the host stops polling the IN endpoint,
+/// intermediate reports are overwritten instead of stalling the tick.
+static HID_REPORT: Signal<CriticalSectionRawMutex, [u8; 16]> = Signal::new();
+/// HID reports successfully handed to the USB endpoint (sender task only).
+static HID_REPORTS_SENT: AtomicU32 = AtomicU32::new(0);
 
 // Upstream-compatible runtime metrics (atomically published by the tasks).
 static PACKET_RATE_HZ: AtomicU32 = AtomicU32::new(0);
@@ -470,13 +477,33 @@ fn snapshot() -> Channels {
 // ---------------------------------------------------------------------------
 // HID: 1 kHz timer-driven reports + failsafe + jitter metrics
 // ---------------------------------------------------------------------------
+//
+// The 1 kHz tick (`hid_tick_task`) and the USB IN writes (`hid_sender_task`)
+// are separate tasks. Writing a HID report on embassy-usb awaits the host
+// polling the IN endpoint; if that lived in the tick loop, a slow host poll
+// (boot, USB suspend, busy host) would delay the timer and show up as tick
+// jitter. Now the tick only signals the newest report and keeps its 1 ms
+// cadence; if the host is not polling, the sender waits while newer reports
+// overwrite stale ones, so the host always receives the latest state.
 
 #[embassy_executor::task]
-async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
+async fn hid_sender_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
+    loop {
+        let report = HID_REPORT.wait().await;
+        if hid.write(&report).await.is_ok() {
+            // Only this task increments the counter (single-threaded executor,
+            // no await between load and store), so plain load/store is enough.
+            let sent = HID_REPORTS_SENT.load(Ordering::Relaxed);
+            HID_REPORTS_SENT.store(sent.wrapping_add(1), Ordering::Relaxed);
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn hid_tick_task() -> ! {
     let mut next = Instant::now();
     let mut last = Instant::now();
     let mut window_start = Instant::now();
-    let mut window_count: u32 = 0;
     let mut window_loops: u32 = 0;
     let mut window_jitter: u32 = 0;
     let mut window_missed: u32 = 0;
@@ -501,8 +528,8 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
         window_jitter = window_jitter.max(dt_us);
 
         // Upstream `process_*_us` measures the axis/button processing time per
-        // sample; here it is snapshot + PT1 + HID report construction (the
-        // blocking USB write is excluded so host polling does not skew it).
+        // sample; here it is snapshot + PT1 + HID report construction. The USB
+        // write happens in `hid_sender_task`.
         let t0 = Instant::now();
         let snap = snapshot();
         let cfg = config();
@@ -513,13 +540,14 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
         if process_count < process_samples.len() {
             process_count += 1;
         }
-
-        if hid.write(&report).await.is_ok() {
-            window_count += 1;
-        }
+        HID_REPORT.signal(report);
 
         if now - window_start >= Duration::from_secs(1) {
-            HID_HZ.store(window_count, Ordering::Relaxed);
+            // Reports actually handed to USB during the window (load+store
+            // without an await is atomic here: only the sender increments).
+            let sent = HID_REPORTS_SENT.load(Ordering::Relaxed);
+            HID_REPORTS_SENT.store(0, Ordering::Relaxed);
+            HID_HZ.store(sent, Ordering::Relaxed);
             HID_JITTER_MAX_US.store(window_jitter, Ordering::Relaxed);
             HID_MISSED_TICKS.store(window_missed, Ordering::Relaxed);
 
@@ -559,9 +587,8 @@ async fn hid_task(mut hid: HidWriter<'static, Driver<'static, USB>, 16>) -> ! {
 
             info!(
                 "hid: {} Hz, max jitter {} us, missed {}",
-                window_count, window_jitter, window_missed
+                sent, window_jitter, window_missed
             );
-            window_count = 0;
             window_loops = 0;
             window_jitter = 0;
             window_missed = 0;
@@ -795,12 +822,16 @@ impl TelemetrySub {
 
 /// Apply an upstream-format mutation and persist it immediately (upstream CLI
 /// commands auto-save; the fork's native `app set ...` keeps manual `app save`).
+/// The mutation is atomic from the caller's point of view: if the flash write
+/// fails, the RAM config is rolled back to the previous value and an error is
+/// returned instead of leaving an unsaved change active.
 async fn apply_and_save(
     cdc: &mut CdcAcmClass<'static, Driver<'static, USB>>,
     flash: &mut CfgFlash,
     cfg: Config,
     ack: &str,
 ) {
+    let previous = config();
     set_config(cfg);
     let seq = CONFIG_SEQ.load(Ordering::Relaxed);
     match save_config(flash, &cfg, seq) {
@@ -808,7 +839,10 @@ async fn apply_and_save(
             CONFIG_SEQ.store(new_seq, Ordering::Relaxed);
             reply(cdc, ack).await;
         }
-        Err(_) => reply_error(cdc, "flash_write_failed").await,
+        Err(_) => {
+            set_config(previous);
+            reply_error(cdc, "flash_write_failed").await;
+        }
     }
 }
 
@@ -1237,7 +1271,8 @@ async fn main(spawner: Spawner) {
     let ws2812 = PioWs2812::new(&mut common, sm0, p.DMA_CH0, Irqs, p.PIN_16, &ws2812_program);
     let led = Output::new(p.PIN_25, Level::Low);
     spawner.spawn(defmt::unwrap!(led_task(ws2812, led)));
-    spawner.spawn(defmt::unwrap!(hid_task(hid)));
+    spawner.spawn(defmt::unwrap!(hid_sender_task(hid)));
+    spawner.spawn(defmt::unwrap!(hid_tick_task()));
 
     loop {
         Timer::after_secs(60).await;

@@ -108,16 +108,24 @@ fork HID metrics. A telemetry push adds `"channels":[…]`; `app get status` and
 | `transport_overflow` | cumulative UART RX error/overrun count |
 | `transport_max_buffered` | largest single UART read in bytes |
 | `mem_free` | fork: free RAM below the current stack pointer (no heap); upstream: free heap |
-| `hid_hz` | fork: HID reports sent in the last 1 s window |
-| `hid_jitter_max_us` | fork: maximum HID tick interval in that window |
-| `hid_missed_ticks` | fork: ticks whose interval exceeded 1.5 ms |
+| `hid_hz` | fork: HID reports actually handed to the USB endpoint in the last 1 s window |
+| `hid_jitter_max_us` | fork: maximum interval between 1 kHz HID tick wakeups in that window |
+| `hid_missed_ticks` | fork: tick intervals that exceeded 1.5 ms |
 
 `link_quality_pct`: if the link is active and `rf_stats_age_ms < 2000`,
 `clamp(rf_lq_pct - rf_stats_age_ms * 0.02, 0, 100)`; otherwise if active,
 `clamp(min(packet_rate_hz / 2.5, 100) - last_packet_age_ms * 0.12, 0, 100)`;
-0 while inactive (integer truncation like upstream). Note that one 1 s HID
-metrics window may show a ~20 ms jitter spike / `hid_missed_ticks=2` when it
-contains a blocking flash sector erase (`app save` or an auto-saving command).
+0 while inactive (integer truncation like upstream).
+
+HID cadence: the 1 kHz tick task generates reports and signals the newest one
+to a separate USB sender task, so waiting for the host to poll the IN endpoint
+never delays the tick. If the host temporarily stops polling, intermediate
+reports are overwritten and it receives the latest state when polling resumes
+(`hid_hz` then reflects the fewer reports actually sent, while the tick
+metrics stay clean). Only firmware-side stalls such as a flash page program
+(one ~8–11 ms tick, `hid_missed_ticks=1..2` during `app save` or an
+auto-saving command) or the sector-reuse erase once per 32 saves (~25 ms)
+appear in `hid_jitter_max_us`.
 
 ## PT1 smoothing
 
@@ -167,6 +175,12 @@ buttons, smoothing flag, f32 cutoff, CRC32). The last two 4 KiB sectors of the
   loaded and the next save appends after the damaged slot.
 - After programming, the slot is read back and verified before `app save`
   reports success.
+- Upstream-compatible mutating commands (`app set map`, `app set axis`,
+  `app set button`, `app set defaults`) apply and save as one step: if the
+  flash write fails, the RAM configuration is rolled back to the previous
+  values and the reply is `{"type":"error","msg":"flash_write_failed"}`.
+  Fork-native setters only touch RAM, so a failed `app save` leaves the
+  unsaved values in RAM (and the previous saved record in flash).
 - Backward compatible: records written by the previous single-record layout at
   offset 0 of a sector are read as slot 0, and legacy 94-byte version 1
   records are still decoded (migrated with smoothing off / 50 Hz defaults).

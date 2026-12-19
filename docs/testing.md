@@ -102,21 +102,29 @@ Scenarios:
 
 ### Latest verified results
 
-RP2040 Pico + CH340 adapter (no receiver), firmware `firmware.uf2` 205,312 B,
-SHA256 `A27494E7…`:
+RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
+205,824 B, SHA256 `94545C07…`:
 
-- **182/182** harness checks, **42/42** host unit tests, `hid_hz=1000`,
+- **182/182** harness checks, **42/42** host unit tests, `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
-  A regular `app save`/auto-save appends a record to the config log without
-  erasing and costs one ~8–9 ms HID stall (`hid_missed_ticks=1`), down from
+  The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
+  the newest report; a separate sender task awaits the host), so windows
+  measured right after boot and during CLI/telemetry polling stay at
+  ~1.0–1.1 ms with 0 missed ticks, where a stalled host poll could previously
+  show ~20 ms. `hid_hz` counts reports actually handed to the USB endpoint.
+- Flash saves append a record to the config log without erasing: one page
+  program costs a single ~8–11 ms tick (`hid_missed_ticks` 1–2), down from
   ~20 ms for the old erase-every-save layout; only the sector-reuse save
-  (every 32nd save) still erases a 4 KiB sector (~25 ms).
-- Config log on hardware: after flashing over a legacy single-record sector
+  (every 32nd save) erases a 4 KiB sector (~25 ms). Upstream-format mutating
+  commands roll the RAM config back and reply `flash_write_failed` if the
+  flash write fails.
+- Config log on hardware (verified on the previous build `34c55f6`, same
+  codec/planner): after flashing over a legacy single-record sector
   (`seq 186`) the firmware loaded it and appended saves 187..217 into the
   same sector with no erase (31 consecutive appends); save 218 triggered the
-  predicted sector reuse + erase (~25 ms stall, `hid_missed_ticks=1`), and
-  the full 182-check harness then passed with wraps, `app save` persistence
-  and `app reboot` checks (ending at `seq 259`).
+  predicted sector reuse + erase (~25 ms stall), and the full 182-check
+  harness then passed with wraps, `app save` persistence and `app reboot`
+  checks.
 - PT1 smoothing at 5 Hz yields 16 distinct intermediate HID values per 200 ms
   step (`0 → 3813 → 13400 → 19405 → … → 32766`), monotonic in both directions,
   persists across `app save`/`app reboot`, and disabling it makes the next
