@@ -13,8 +13,14 @@ pub const CRSF_MIN: u16 = 172;
 pub const CRSF_MAX: u16 = 1811;
 pub const CRSF_CENTER: u16 = 992;
 pub const DEADBAND: i32 = 4;
+/// Default failsafe timeout (no RC frame for more than this -> failsafe).
 pub const FAILSAFE_MS: u64 = 500;
+/// Configurable failsafe timeout limits, in milliseconds.
+pub const FAILSAFE_MS_MIN: u16 = 100;
+pub const FAILSAFE_MS_MAX: u16 = 5000;
 pub const BUTTON_TH: u16 = 1500;
+/// Maximum configurable button hysteresis width, in raw CRSF counts.
+pub const BUTTON_HYSTERESIS_MAX: u16 = 500;
 pub const PASSTHROUGH_DEFAULT_BAUD: u32 = 420_000;
 pub const SMOOTHING_DEFAULT_CUTOFF_HZ: f32 = 50.0;
 pub const CUTOFF_MIN_HZ: f32 = 0.1;
@@ -83,10 +89,15 @@ pub fn status_led_color(passthrough: bool, active: bool, smoothing: bool, now_ms
 pub const PROTO: &str = "0.2.0-fork";
 
 pub const CONFIG_MAGIC: u32 = 0x4352_5346; // "CRSF"
-pub const CONFIG_VERSION: u16 = 2;
+pub const CONFIG_VERSION: u16 = 3;
 /// magic(4) + version(2) + seq(4) + deadband(2) + axes(30) + buttons(48)
-/// + smoothing(1) + cutoff f32(4) + crc32(4) = 99 bytes.
-pub const CONFIG_BYTES: usize = 99;
+/// + smoothing(1) + cutoff f32(4) + failsafe_ms u16(2)
+/// + button_hysteresis u16(2) + failsafe_hold u8(1) + crc32(4) = 104 bytes.
+pub const CONFIG_BYTES: usize = 104;
+/// Size of a version-2 record (no failsafe/hysteresis fields), accepted for
+/// migration with `failsafe_ms = 500`, `failsafe_hold = false`,
+/// `button_hysteresis = 0`.
+pub const CONFIG_V2_BYTES: usize = 99;
 /// Size of a version-1 record still accepted for migration.
 pub const CONFIG_V1_BYTES: usize = 94;
 
@@ -111,6 +122,14 @@ pub struct Config {
     pub deadband: u16,
     pub smoothing: bool,
     pub cutoff_hz: f32,
+    /// Failsafe timeout in milliseconds (`FAILSAFE_MS_MIN..=FAILSAFE_MS_MAX`).
+    pub failsafe_ms: u16,
+    /// `false`: failsafe outputs safe axes (`FAILSAFE_AXES`, no buttons);
+    /// `true`: failsafe holds the last output emitted while the link was up.
+    pub failsafe_hold: bool,
+    /// Button hysteresis half-band in raw counts (`0..=BUTTON_HYSTERESIS_MAX`).
+    /// `0` keeps the upstream single-threshold behaviour (`raw > th`).
+    pub button_hysteresis: u16,
 }
 
 /// AETR default mapping, identical to the C++ `applyDefaultMapping()`.
@@ -227,6 +246,9 @@ pub const DEFAULT_CONFIG: Config = Config {
     deadband: DEADBAND as u16,
     smoothing: false,
     cutoff_hz: SMOOTHING_DEFAULT_CUTOFF_HZ,
+    failsafe_ms: FAILSAFE_MS as u16,
+    failsafe_hold: false,
+    button_hysteresis: 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -404,10 +426,16 @@ impl Channels {
         }
     }
 
-    /// Failsafe condition: no frame for more than `FAILSAFE_MS`.
+    /// Failsafe condition with the default timeout (`FAILSAFE_MS`).
     pub fn is_active(&self) -> bool {
+        self.is_active_with(FAILSAFE_MS)
+    }
+
+    /// Link is active while the newest RC frame is at most `failsafe_ms` old.
+    /// No frame yet (`None`) is always inactive.
+    pub fn is_active_with(&self, failsafe_ms: u64) -> bool {
         match self.last_age_ms {
-            Some(age) => age <= FAILSAFE_MS,
+            Some(age) => age <= failsafe_ms,
             None => false,
         }
     }
@@ -453,10 +481,22 @@ fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
     ]
 }
 
-fn buttons_mask(ch: &Channels, cfg: &Config) -> u32 {
+/// Button bitmask with hysteresis. `pressed` is the previous bitmask (0 when
+/// stateless): with hysteresis `h`, a released button presses at
+/// `raw > th + h` and a pressed button releases at `raw <= th - h`, so values
+/// inside the band keep their state. `h = 0` is the upstream rule `raw > th`.
+pub fn buttons_mask_hysteresis(ch: &Channels, cfg: &Config, pressed: u32) -> u32 {
     let mut buttons: u32 = 0;
+    let h = cfg.button_hysteresis;
     for (i, b) in cfg.buttons.iter().enumerate() {
-        if ch.ch[b.ch] > b.th {
+        let raw = ch.ch[b.ch];
+        let was_pressed = pressed & (1 << i) != 0;
+        let threshold = if was_pressed {
+            b.th.saturating_sub(h)
+        } else {
+            b.th.saturating_add(h)
+        };
+        if raw > threshold {
             buttons |= 1 << i;
         }
     }
@@ -472,10 +512,13 @@ fn encode_report(axes: [i16; 6], buttons: u32) -> [u8; 16] {
     report
 }
 
-/// 16-byte HID report: 6 x i16 LE axes + u32 LE buttons (no smoothing).
+/// 16-byte HID report: 6 x i16 LE axes + u32 LE buttons (no smoothing, no
+/// state). Hysteresis is evaluated from the released state, and failsafe
+/// always uses [`FAILSAFE_AXES`] because "hold last output" needs the stateful
+/// [`build_report_smoothed`] path.
 pub fn build_report_cfg(ch: &Channels, cfg: &Config) -> [u8; 16] {
-    if ch.is_active() {
-        encode_report(axis_targets(ch, cfg), buttons_mask(ch, cfg))
+    if ch.is_active_with(cfg.failsafe_ms as u64) {
+        encode_report(axis_targets(ch, cfg), buttons_mask_hysteresis(ch, cfg, 0))
     } else {
         encode_report(FAILSAFE_AXES, 0)
     }
@@ -486,10 +529,14 @@ pub fn build_report(ch: &Channels) -> [u8; 16] {
     build_report_cfg(ch, &DEFAULT_CONFIG)
 }
 
-/// Persistent PT1 state for the 6 axes (upstream `_lastValues[16]`).
+/// Persistent HID output state: PT1 filter state for the 6 axes (upstream
+/// `_lastValues[16]`), the previous button bitmask for hysteresis, and whether
+/// an active report has been emitted since boot / the last safe failsafe.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Smoother {
     last: [f32; 6],
+    last_buttons: u32,
+    has_output: bool,
 }
 
 impl Default for Smoother {
@@ -501,25 +548,45 @@ impl Default for Smoother {
 impl Smoother {
     /// Upstream starts with all zeros, so an enabled filter ramps in from 0.
     pub const fn new() -> Self {
-        Self { last: [0.0; 6] }
+        Self {
+            last: [0.0; 6],
+            last_buttons: 0,
+            has_output: false,
+        }
     }
 }
 
-/// 16-byte HID report with optional per-axis PT1 smoothing.
+/// 16-byte HID report with optional per-axis PT1 smoothing, hysteresis and
+/// configurable failsafe.
 ///
 /// `dt_s` is the time since the previous tick (1 kHz HID task -> ~0.001).
 /// When smoothing is disabled the filter state tracks the mapped target, so
-/// enabling it later starts from the current stick position. While inactive
-/// (failsafe) the state is reset to `FAILSAFE_AXES`; on recovery the sticks
-/// therefore glide out of the failsafe report the host actually received.
+/// enabling it later starts from the current stick position. Buttons use
+/// `cfg.button_hysteresis` across ticks.
+///
+/// While inactive (failsafe, older than `cfg.failsafe_ms`):
+/// - `cfg.failsafe_hold == false`: the state is reset to `FAILSAFE_AXES` and
+///   no buttons; on recovery the sticks glide out of the failsafe report the
+///   host actually received.
+/// - `cfg.failsafe_hold == true`: once an active report has been emitted, the
+///   last axes and button bitmask are held unchanged (the filter state is kept,
+///   so recovery continues from the held values without a jump). Before the
+///   first active report the safe failsafe values are emitted.
 pub fn build_report_smoothed(
     ch: &Channels,
     cfg: &Config,
     smoother: &mut Smoother,
     dt_s: f32,
 ) -> [u8; 16] {
-    if !ch.is_active() {
+    if !ch.is_active_with(cfg.failsafe_ms as u64) {
+        if cfg.failsafe_hold && smoother.has_output {
+            let axes: [i16; 6] =
+                core::array::from_fn(|i| smoother.last[i].clamp(-32767.0, 32767.0) as i16);
+            return encode_report(axes, smoother.last_buttons);
+        }
         smoother.last = FAILSAFE_AXES.map(|v| v as f32);
+        smoother.last_buttons = 0;
+        smoother.has_output = false;
         return encode_report(FAILSAFE_AXES, 0);
     }
 
@@ -550,7 +617,10 @@ pub fn build_report_smoothed(
             smoother.last[i] = targets[i] as f32;
         }
     }
-    encode_report(axes, buttons_mask(ch, cfg))
+    let buttons = buttons_mask_hysteresis(ch, cfg, smoother.last_buttons);
+    smoother.last_buttons = buttons;
+    smoother.has_output = true;
+    encode_report(axes, buttons)
 }
 
 /// Cutoff rounded to tenths of a hertz for JSON output. Integer formatting
@@ -638,17 +708,20 @@ pub fn status_json(
     metrics: &Metrics,
     cfg: &Config,
     include_channels: bool,
-) -> heapless::String<1024> {
-    let mut s: heapless::String<1024> = heapless::String::new();
-    let active = channels.is_active();
-    // Upstream reports FAILSAFE_MS + 1 while inactive (never 999999).
+) -> heapless::String<1280> {
+    let mut s: heapless::String<1280> = heapless::String::new();
+    let failsafe_ms = cfg.failsafe_ms as u64;
+    let active = channels.is_active_with(failsafe_ms);
+    // Upstream reports FAILSAFE_MS + 1 while inactive (never 999999); the
+    // fork reports its configured timeout + 1.
+    let inactive_age = cfg.failsafe_ms as u32 + 1;
     let last_age_ms: u32 = if active {
         channels
             .last_age_ms
-            .unwrap_or(FAILSAFE_MS + 1)
+            .unwrap_or(failsafe_ms + 1)
             .min(u32::MAX as u64) as u32
     } else {
-        (FAILSAFE_MS + 1) as u32
+        inactive_age
     };
     let rf_valid = metrics.rf.is_valid();
     let rf_age_reported = if rf_valid {
@@ -666,7 +739,7 @@ pub fn status_json(
     let tenths = cutoff_tenths(cfg.cutoff_hz);
     let _ = write!(
         s,
-        "{{\"type\":\"status\",\"proto\":\"{}\",\"uptime_ms\":{},\"mode\":\"{}\",\"link_active\":{},\"packets\":{},\"packet_rate_hz\":{},\"last_packet_age_ms\":{},\"link_quality_pct\":{},\"rf_stats_valid\":{},\"rf_lq_pct\":{},\"rf_uplink_rssi_dbm\":-{},\"rf_uplink_snr_db\":{},\"rf_stats_age_ms\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"deadband\":{},\"loop0_hz\":{},\"loop1_hz\":{},\"process_avg_us\":{},\"process_p95_us\":{},\"process_max_us\":{},\"transport_overflow\":{},\"transport_max_buffered\":{},\"mem_free\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
+        "{{\"type\":\"status\",\"proto\":\"{}\",\"uptime_ms\":{},\"mode\":\"{}\",\"link_active\":{},\"packets\":{},\"packet_rate_hz\":{},\"last_packet_age_ms\":{},\"link_quality_pct\":{},\"rf_stats_valid\":{},\"rf_lq_pct\":{},\"rf_uplink_rssi_dbm\":-{},\"rf_uplink_snr_db\":{},\"rf_stats_age_ms\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"deadband\":{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},\"loop0_hz\":{},\"loop1_hz\":{},\"process_avg_us\":{},\"process_p95_us\":{},\"process_max_us\":{},\"transport_overflow\":{},\"transport_max_buffered\":{},\"mem_free\":{},\"hid_hz\":{},\"hid_jitter_max_us\":{},\"hid_missed_ticks\":{}",
         PROTO,
         metrics.uptime_ms,
         if metrics.passthrough { "passthrough" } else { "gamepad" },
@@ -684,6 +757,9 @@ pub fn status_json(
         tenths / 10,
         tenths % 10,
         cfg.deadband,
+        cfg.failsafe_ms,
+        cfg.failsafe_hold,
+        cfg.button_hysteresis,
         metrics.loop0_hz,
         metrics.loop1_hz,
         metrics.process_avg_us,
@@ -750,13 +826,16 @@ pub fn config_json(cfg: &Config, seq: u32) -> heapless::String<1024> {
     let mut s: heapless::String<1024> = heapless::String::new();
     let _ = write!(
         s,
-        "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},",
+        "{{\"type\":\"config\",\"version\":{},\"seq\":{},\"deadband\":{},\"smoothing\":{},\"cutoff_hz\":{}.{},\"failsafe_ms\":{},\"failsafe_hold\":{},\"button_hysteresis\":{},",
         CONFIG_VERSION,
         seq,
         cfg.deadband,
         cfg.smoothing,
         cutoff_tenths(cfg.cutoff_hz) / 10,
-        cutoff_tenths(cfg.cutoff_hz) % 10
+        cutoff_tenths(cfg.cutoff_hz) % 10,
+        cfg.failsafe_ms,
+        cfg.failsafe_hold,
+        cfg.button_hysteresis
     );
     push_axes_json(&mut s, cfg);
     let _ = s.push(',');
@@ -1014,14 +1093,20 @@ pub fn encode_config(cfg: &Config, seq: u32) -> [u8; CONFIG_BYTES] {
     out[p] = cfg.smoothing as u8;
     out[p + 1..p + 5].copy_from_slice(&cfg.cutoff_hz.to_le_bytes());
     p += 5;
+    out[p..p + 2].copy_from_slice(&cfg.failsafe_ms.to_le_bytes());
+    out[p + 2..p + 4].copy_from_slice(&cfg.button_hysteresis.to_le_bytes());
+    out[p + 4] = cfg.failsafe_hold as u8;
+    p += 5;
     let crc = crc32(&out[..p]);
     out[p..p + 4].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
-/// Parse and validate a record (version 2, or version 1 for migration).
-/// Version-1 records lack smoothing fields and decode with defaults
-/// (`smoothing = false`, `cutoff_hz = 50.0`).
+/// Parse and validate a record (version 3, or version 2 / version 1 for
+/// migration). Version-1 records lack smoothing fields and decode with
+/// defaults (`smoothing = false`, `cutoff_hz = 50.0`); version-2 records also
+/// decode with defaults for the version-3 fields (`failsafe_ms = 500`,
+/// `failsafe_hold = false`, `button_hysteresis = 0`).
 pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
     if data.len() < CONFIG_V1_BYTES {
         return None;
@@ -1031,13 +1116,20 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         return None;
     }
     let version = u16::from_le_bytes([data[4], data[5]]);
-    let extended = match version {
-        1 => false,
+    // 0 = v1 (no smoothing block), 1 = v2 (smoothing block), 2 = v3 (+ failsafe/hysteresis).
+    let layout = match version {
+        1 => 0u8,
         2 => {
+            if data.len() < CONFIG_V2_BYTES {
+                return None;
+            }
+            1
+        }
+        3 => {
             if data.len() < CONFIG_BYTES {
                 return None;
             }
-            true
+            2
         }
         _ => return None,
     };
@@ -1077,7 +1169,7 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
         p += 3;
     }
 
-    if extended {
+    if layout >= 1 {
         if data[p] > 1 {
             return None;
         }
@@ -1087,6 +1179,22 @@ pub fn decode_config(data: &[u8]) -> Option<(Config, u32)> {
             return None;
         }
         cfg.cutoff_hz = cutoff;
+        p += 5;
+    }
+
+    if layout >= 2 {
+        let failsafe_ms = u16::from_le_bytes([data[p], data[p + 1]]);
+        let hysteresis = u16::from_le_bytes([data[p + 2], data[p + 3]]);
+        let hold = data[p + 4];
+        if !(FAILSAFE_MS_MIN..=FAILSAFE_MS_MAX).contains(&failsafe_ms)
+            || hysteresis > BUTTON_HYSTERESIS_MAX
+            || hold > 1
+        {
+            return None;
+        }
+        cfg.failsafe_ms = failsafe_ms;
+        cfg.button_hysteresis = hysteresis;
+        cfg.failsafe_hold = hold != 0;
         p += 5;
     }
 
@@ -1275,6 +1383,14 @@ mod tests {
         }
     }
 
+    fn axes_of(r: [u8; 16]) -> [i16; 6] {
+        core::array::from_fn(|i| i16::from_le_bytes([r[i * 2], r[i * 2 + 1]]))
+    }
+
+    fn buttons_of(r: [u8; 16]) -> u32 {
+        u32::from_le_bytes([r[12], r[13], r[14], r[15]])
+    }
+
     #[test]
     fn center_is_zero() {
         // C++ computes center as (min + max) / 2 = 991 (integer division).
@@ -1385,6 +1501,9 @@ mod tests {
             "\"hid_hz\":1000",
             "\"hid_jitter_max_us\":120",
             "\"hid_missed_ticks\":0",
+            "\"failsafe_ms\":500",
+            "\"failsafe_hold\":false",
+            "\"button_hysteresis\":0",
         ] {
             assert!(s.contains(key), "status missing {key}: {s}");
         }
@@ -1445,11 +1564,15 @@ mod tests {
         let mut cfg = DEFAULT_CONFIG;
         cfg.smoothing = true;
         cfg.cutoff_hz = 45.0;
+        cfg.failsafe_ms = 750;
+        cfg.failsafe_hold = true;
+        cfg.button_hysteresis = 30;
         let s = config_json(&cfg, 7);
-        assert!(s.starts_with("{\"type\":\"config\",\"version\":2"));
+        assert!(s.starts_with("{\"type\":\"config\",\"version\":3"));
         assert!(s.contains("\"seq\":7"));
         assert!(s.contains("\"smoothing\":true"));
         assert!(s.contains("\"cutoff_hz\":45.0"));
+        assert!(s.contains("\"failsafe_ms\":750,\"failsafe_hold\":true,\"button_hysteresis\":30"));
         assert!(s.contains("\"idx\":15"));
         assert!(s.ends_with("}]}"));
     }
@@ -1493,7 +1616,12 @@ mod tests {
         cfg.deadband = 10;
         cfg.smoothing = true;
         cfg.cutoff_hz = 33.3;
+        cfg.failsafe_ms = 1500;
+        cfg.failsafe_hold = true;
+        cfg.button_hysteresis = 25;
         let bytes = encode_config(&cfg, 1234);
+        assert_eq!(bytes.len(), CONFIG_BYTES);
+        assert_eq!(&bytes[4..6], &3u16.to_le_bytes());
         let (back, seq) = decode_config(&bytes).expect("decode");
         assert_eq!(seq, 1234);
         assert_eq!(back, cfg);
@@ -1504,11 +1632,11 @@ mod tests {
         let mut cfg = DEFAULT_CONFIG;
         cfg.axes[0].max = 1500;
         cfg.deadband = 10;
-        let v2 = encode_config(&cfg, 77);
+        let v3 = encode_config(&cfg, 77);
         // Version-1 layout: identical header/axes/buttons (first 90 bytes),
         // version=1 and CRC over the first 90 bytes.
         let mut v1 = [0u8; CONFIG_V1_BYTES];
-        v1[..90].copy_from_slice(&v2[..90]);
+        v1[..90].copy_from_slice(&v3[..90]);
         v1[4..6].copy_from_slice(&1u16.to_le_bytes());
         let crc = crc32(&v1[..90]);
         v1[90..94].copy_from_slice(&crc.to_le_bytes());
@@ -1518,6 +1646,35 @@ mod tests {
         assert_eq!(back.deadband, 10);
         assert!(!back.smoothing);
         assert_eq!(back.cutoff_hz, 50.0);
+        assert_eq!(back.failsafe_ms, 500);
+        assert!(!back.failsafe_hold);
+        assert_eq!(back.button_hysteresis, 0);
+    }
+
+    #[test]
+    fn config_v2_migrates_with_failsafe_and_hysteresis_defaults() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.axes[1].max = 1600;
+        cfg.deadband = 7;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 42.0;
+        let v3 = encode_config(&cfg, 88);
+        // Version-2 layout: header/axes/buttons + smoothing + cutoff (95 bytes)
+        // + CRC over those 95 bytes (99 bytes total), no v3 fields.
+        let mut v2 = [0u8; CONFIG_V2_BYTES];
+        v2[..95].copy_from_slice(&v3[..95]);
+        v2[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let crc = crc32(&v2[..95]);
+        v2[95..99].copy_from_slice(&crc.to_le_bytes());
+        let (back, seq) = decode_config(&v2).expect("v2 must migrate");
+        assert_eq!(seq, 88);
+        assert_eq!(back.axes[1].max, 1600);
+        assert_eq!(back.deadband, 7);
+        assert!(back.smoothing);
+        assert_eq!(back.cutoff_hz, 42.0);
+        assert_eq!(back.failsafe_ms, 500);
+        assert!(!back.failsafe_hold);
+        assert_eq!(back.button_hysteresis, 0);
     }
 
     #[test]
@@ -1541,10 +1698,10 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_invalid_v2_fields_even_with_valid_crc() {
+    fn config_rejects_invalid_v3_fields_even_with_valid_crc() {
         let fix_crc = |mut b: [u8; CONFIG_BYTES]| {
-            let crc = crc32(&b[..95]);
-            b[95..99].copy_from_slice(&crc.to_le_bytes());
+            let crc = crc32(&b[..100]);
+            b[100..104].copy_from_slice(&crc.to_le_bytes());
             b
         };
         let base = encode_config(&DEFAULT_CONFIG, 5);
@@ -1561,6 +1718,37 @@ mod tests {
                 "cutoff {cutoff} accepted"
             );
         }
+        // failsafe_ms at [95..97] must be within 100..=5000
+        for ms in [0u16, 99, 5001, u16::MAX] {
+            let mut bad = base;
+            bad[95..97].copy_from_slice(&ms.to_le_bytes());
+            assert!(
+                decode_config(&fix_crc(bad)).is_none(),
+                "failsafe_ms {ms} accepted"
+            );
+        }
+        for ms in [FAILSAFE_MS_MIN, 500, FAILSAFE_MS_MAX] {
+            let mut good = base;
+            good[95..97].copy_from_slice(&ms.to_le_bytes());
+            let (cfg, _) = decode_config(&fix_crc(good)).expect("in-range failsafe_ms");
+            assert_eq!(cfg.failsafe_ms, ms);
+        }
+        // button_hysteresis at [97..99] must be 0..=BUTTON_HYSTERESIS_MAX
+        for h in [BUTTON_HYSTERESIS_MAX + 1, u16::MAX] {
+            let mut bad = base;
+            bad[97..99].copy_from_slice(&h.to_le_bytes());
+            assert!(
+                decode_config(&fix_crc(bad)).is_none(),
+                "hysteresis {h} accepted"
+            );
+        }
+        // failsafe_hold at [99] must be 0 or 1
+        let mut bad = base;
+        bad[99] = 2;
+        assert!(decode_config(&fix_crc(bad)).is_none());
+        // A v3 record truncated to the old 99-byte size must fail.
+        let full = encode_config(&DEFAULT_CONFIG, 1);
+        assert!(decode_config(&full[..CONFIG_V2_BYTES]).is_none());
     }
 
     #[test]
@@ -1660,6 +1848,174 @@ mod tests {
             x > 0 && x < 2000,
             "recovery tick should start near 0, got {x}"
         );
+    }
+
+    #[test]
+    fn failsafe_timeout_is_configurable() {
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        raw[2] = 1811;
+        let mut ch = active(raw);
+        ch.last_age_ms = Some(700);
+        let mut cfg = DEFAULT_CONFIG; // default timeout 500 ms
+        assert!(!ch.is_active());
+        assert_eq!(axes_of(build_report_cfg(&ch, &cfg)), FAILSAFE_AXES);
+        cfg.failsafe_ms = 1000;
+        assert!(ch.is_active_with(cfg.failsafe_ms as u64));
+        let a = axes_of(build_report_cfg(&ch, &cfg));
+        assert_eq!(a[0], 32767);
+        assert_eq!(a[2], 32767);
+
+        // Strictly beyond the configured timeout -> failsafe (stateful path).
+        ch.last_age_ms = Some(1001);
+        let mut sm = Smoother::new();
+        let a = axes_of(build_report_smoothed(&ch, &cfg, &mut sm, 0.001));
+        assert_eq!(a, FAILSAFE_AXES);
+        // At exactly the timeout the link is still active.
+        ch.last_age_ms = Some(1000);
+        assert!(ch.is_active_with(1000));
+
+        // status JSON: inactive age is timeout + 1, and the setting is reported.
+        ch.last_age_ms = Some(2000);
+        let s = status_json(&ch, &Metrics::default(), &cfg, false);
+        assert!(s.contains("\"link_active\":false"), "{s}");
+        assert!(s.contains("\"last_packet_age_ms\":1001"), "{s}");
+        assert!(s.contains("\"failsafe_ms\":1000"), "{s}");
+    }
+
+    #[test]
+    fn failsafe_hold_keeps_last_output_until_recovery() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.failsafe_hold = true;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 10.0;
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        raw[6] = 1800; // CH7 -> buttons 0 and 10 pressed
+        let ch = active(raw);
+        let mut sm = Smoother::new();
+        // Before any active frame, hold falls back to the safe failsafe output.
+        let idle = Channels::new();
+        let r = build_report_smoothed(&idle, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(r), FAILSAFE_AXES);
+        assert_eq!(buttons_of(r), 0);
+
+        // Run active frames so smoothing builds up a non-zero state.
+        for _ in 0..50 {
+            let _ = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        }
+        let last_active = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        let last_axes = axes_of(last_active);
+        assert!(last_axes[0] > 0 && last_axes[0] < 32767);
+        assert_eq!(buttons_of(last_active) & 0x401, 0x401);
+
+        // During failsafe the last output (axes + buttons) is held bit-exact.
+        let stale = Channels {
+            ch: raw,
+            last_age_ms: Some(FAILSAFE_MS + 1),
+            packets: 1,
+        };
+        let held = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        assert_eq!(held, last_active);
+        // A stale input change does not leak through while holding.
+        let mut other = stale;
+        other.ch[0] = CRSF_MIN;
+        assert_eq!(build_report_smoothed(&other, &cfg, &mut sm, 0.001), held);
+
+        // Recovery continues from the held filter state (no jump to safe axes).
+        let resumed = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        let resumed_axes = axes_of(resumed);
+        assert!(resumed_axes[0] >= last_axes[0]);
+        assert!(resumed_axes[0] > 0);
+
+        // Hold off while still stale returns the safe report and resets state.
+        cfg.failsafe_hold = false;
+        let safe = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(safe), FAILSAFE_AXES);
+        assert_eq!(buttons_of(safe), 0);
+        // Re-enabling hold before any new active frame stays safe (no stale data).
+        cfg.failsafe_hold = true;
+        let safe2 = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(safe2), FAILSAFE_AXES);
+        assert_eq!(buttons_of(safe2), 0);
+    }
+
+    #[test]
+    fn button_hysteresis_suppresses_chatter_around_threshold() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.button_hysteresis = 20;
+        let mut raw = [CRSF_CENTER; 16];
+        raw[6] = 1500; // CH7 at threshold: not pressed from released state
+        assert_eq!(buttons_mask_hysteresis(&active(raw), &cfg, 0) & 0x401, 0);
+        // Released state: needs raw > th + h = 1520 to press.
+        raw[6] = 1520;
+        assert_eq!(buttons_mask_hysteresis(&active(raw), &cfg, 0) & 0x401, 0);
+        raw[6] = 1521;
+        let pressed = buttons_mask_hysteresis(&active(raw), &cfg, 0);
+        assert_eq!(pressed & 0x401, 0x401);
+        // Pressed state: stays pressed while raw > th - h = 1480.
+        for v in [1520u16, 1500, 1481] {
+            raw[6] = v;
+            assert_eq!(
+                buttons_mask_hysteresis(&active(raw), &cfg, pressed) & 0x401,
+                0x401,
+                "raw {v}"
+            );
+        }
+        // Releases at raw <= 1480.
+        raw[6] = 1480;
+        assert_eq!(
+            buttons_mask_hysteresis(&active(raw), &cfg, pressed) & 0x401,
+            0
+        );
+        // With h = 0 the rule is the upstream single threshold raw > th.
+        cfg.button_hysteresis = 0;
+        raw[6] = 1500;
+        assert_eq!(
+            buttons_mask_hysteresis(&active(raw), &cfg, 0xFFFF) & 0x401,
+            0
+        );
+        raw[6] = 1501;
+        assert_eq!(
+            buttons_mask_hysteresis(&active(raw), &cfg, 0) & 0x401,
+            0x401
+        );
+    }
+
+    #[test]
+    fn stateful_report_applies_hysteresis_and_carries_state() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.button_hysteresis = 20;
+        let mut raw = [CRSF_CENTER; 16];
+        let mut sm = Smoother::new();
+        raw[6] = 1525; // > th + h: presses from released state
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0x401);
+        raw[6] = 1505; // inside the band: stays pressed
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0x401);
+        raw[6] = 1480; // <= th - h: releases
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0);
+        raw[6] = 1505; // inside the band from released state: stays released
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0);
+
+        // Failsafe resets the hysteresis state: after a pressed frame and a
+        // failsafe tick, a resumed in-band value stays released.
+        raw[6] = 1700;
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0x401);
+        let stale = Channels {
+            ch: raw,
+            last_age_ms: Some(FAILSAFE_MS + 1),
+            packets: 1,
+        };
+        let safe = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(safe), 0);
+        raw[6] = 1505;
+        let r = build_report_smoothed(&active(raw), &cfg, &mut sm, 0.001);
+        assert_eq!(buttons_of(r) & 0x401, 0);
     }
 
     #[test]
@@ -2713,9 +3069,21 @@ mod tests {
         let mut accepted = 0usize;
         for _ in 0..2000 {
             let mut rec = base;
-            for _ in 0..1 + rng.below(4) {
-                let idx = rng.below(CONFIG_BYTES as u32) as usize;
-                rec[idx] ^= 1 << rng.below(8);
+            let mut flips = [(0usize, 0u32); 4];
+            for (nf, _) in (0..1 + rng.below(4)).enumerate() {
+                // Flip a distinct bit each time so the same bit is never
+                // toggled twice back to the valid record.
+                let mut idx;
+                let mut bit;
+                loop {
+                    idx = rng.below(CONFIG_BYTES as u32) as usize;
+                    bit = rng.below(8);
+                    if !flips[..nf].contains(&(idx, bit)) {
+                        break;
+                    }
+                }
+                rec[idx] ^= 1 << bit;
+                flips[nf] = (idx, bit);
             }
             if let Some((cfg, seq)) = decode_config(&rec) {
                 accepted += 1;

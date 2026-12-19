@@ -89,6 +89,9 @@ export function App() {
   const [draftSmoothing, setDraftSmoothing] = useState(false);
   const [draftCutoff, setDraftCutoff] = useState("50.0");
   const [draftDeadband, setDraftDeadband] = useState("4");
+  const [draftFailsafeMs, setDraftFailsafeMs] = useState("500");
+  const [draftFailsafeHold, setDraftFailsafeHold] = useState(false);
+  const [draftHysteresis, setDraftHysteresis] = useState("0");
   const settingsDirtyRef = useRef(false);
 
   const [demoMode, setDemoMode] = useState<boolean>(initialDemoMode);
@@ -109,6 +112,9 @@ export function App() {
     setDraftSmoothing(!!st.smoothing);
     setDraftCutoff(formatCutoff(st.cutoff_hz));
     setDraftDeadband(String(st.deadband ?? 4));
+    setDraftFailsafeMs(String(st.failsafe_ms ?? 500));
+    setDraftFailsafeHold(!!st.failsafe_hold);
+    setDraftHysteresis(String(st.button_hysteresis ?? 0));
   }, []);
 
   const applyMapState = useCallback((map: MapPayload) => {
@@ -464,18 +470,28 @@ export function App() {
   };
 
   const applySettings = async () => {
-    const { cutoff, deadband, errors } = validateSettings(draftCutoff, draftDeadband, isFork);
+    const { cutoff, deadband, failsafeMs, hysteresis, errors } = validateSettings(
+      draftCutoff,
+      draftDeadband,
+      isFork,
+      draftFailsafeMs,
+      draftHysteresis,
+    );
     if (errors.length > 0) {
       setActionMessage({ kind: "error", text: errors.join("; ") });
       return;
     }
     const smoothing = draftSmoothing;
+    const failsafeHold = draftFailsafeHold;
     await runAction(async () => {
       const svc = requireConnected();
       if (isFork) {
         await expectReply(`app set smoothing ${smoothing ? 1 : 0}`, (m) => m.type === "ok", 1500);
         await expectReply(`app set cutoff ${cutoff}`, (m) => m.type === "ok", 1500);
         await expectReply(`app set deadband ${deadband}`, (m) => m.type === "ok", 1500);
+        await expectReply(`app set failsafe ${failsafeMs}`, (m) => m.type === "ok", 1500);
+        await expectReply(`app set failsafe_hold ${failsafeHold ? 1 : 0}`, (m) => m.type === "ok", 1500);
+        await expectReply(`app set hysteresis ${hysteresis}`, (m) => m.type === "ok", 1500);
         const saved = await expectReply(
           "app save",
           (m) => m.type === "ok" && (m as OkPayload).saved === true,
@@ -566,6 +582,9 @@ export function App() {
       setDraftSmoothing(false);
       setDraftCutoff("50.0");
       setDraftDeadband("4");
+      setDraftFailsafeMs("500");
+      setDraftFailsafeHold(false);
+      setDraftHysteresis("0");
       setActionMessage(null);
       appendLog("Demo mode disabled.");
       return;
@@ -859,6 +878,58 @@ export function App() {
               }}
             />
           </label>
+          <label className="fieldRow">
+            <span>Failsafe timeout (ms)</span>
+            <input
+              type="number"
+              min={100}
+              max={5000}
+              step={50}
+              value={draftFailsafeMs}
+              disabled={connected && !isFork}
+              title={
+                isFork
+                  ? "No RC frame for longer than this -> failsafe (100–5000 ms)"
+                  : "Failsafe timeout is available on fork firmware only"
+              }
+              onChange={(e) => {
+                settingsDirtyRef.current = true;
+                setDraftFailsafeMs(e.target.value);
+              }}
+            />
+          </label>
+          <label className="fieldRow">
+            <span>Button hysteresis (counts)</span>
+            <input
+              type="number"
+              min={0}
+              max={500}
+              step={5}
+              value={draftHysteresis}
+              disabled={connected && !isFork}
+              title={
+                isFork
+                  ? "Press above th+h, release at/below th-h (0 = single threshold)"
+                  : "Button hysteresis is available on fork firmware only"
+              }
+              onChange={(e) => {
+                settingsDirtyRef.current = true;
+                setDraftHysteresis(e.target.value);
+              }}
+            />
+          </label>
+          <label className="checkRow" title="Fork setting: hold the last HID output during failsafe">
+            <input
+              type="checkbox"
+              checked={draftFailsafeHold}
+              disabled={connected && !isFork}
+              onChange={(e) => {
+                settingsDirtyRef.current = true;
+                setDraftFailsafeHold(e.target.checked);
+              }}
+            />
+            <span>Failsafe holds last output</span>
+          </label>
           <button
             type="button"
             className="primary"
@@ -869,9 +940,12 @@ export function App() {
           </button>
         </div>
         <p className="hint">
-          Cutoff range 0.1–1000 Hz (default 50 Hz, smoothing off). On fork firmware settings are written to
-          RAM and saved to flash right away with <code>app save</code>; upstream firmware stores them
-          automatically.
+          Cutoff range 0.1–1000 Hz (default 50 Hz, smoothing off). Fork extras: failsafe timeout 100–5000 ms
+          (default 500; without it the HID reports the safe failsafe axes `[0, 0, -32767, 0, 0, 0]`, with
+          hold enabled it keeps the last sticks/buttons), button hysteresis 0–500 counts (default 0 = single
+          threshold `raw &gt; th`; with h the button presses above `th+h` and releases at/below `th-h`). On
+          fork firmware settings are written to RAM and saved to flash right away with <code>app save</code>;
+          upstream firmware stores them automatically.
         </p>
         <div className="actions">
           <button

@@ -649,7 +649,8 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     seq0 = cfg0.get("seq", 0)
 
     for c in ("app set axis 0 max 1500", "app set axis 0 invert 1", "app set deadband 10",
-              "app set button 0 ch 9", "app set button 0 th 1600"):
+              "app set button 0 ch 9", "app set button 0 th 1600",
+              "app set failsafe 750", "app set failsafe_hold 1", "app set hysteresis 25"):
         rep = pico.json(c)
         r.check(f"setter accepted: {c}", rep.get("type") == "ok", str(rep))
     cfg1 = pico.json("app get config")
@@ -657,7 +658,9 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     b0 = cfg1.get("buttons", [{}])[0]
     r.check("config reflects setters",
             a0.get("max") == 1500 and a0.get("invert") is True and cfg1.get("deadband") == 10
-            and b0.get("ch") == 9 and b0.get("th") == 1600, str(cfg1))
+            and b0.get("ch") == 9 and b0.get("th") == 1600
+            and cfg1.get("failsafe_ms") == 750 and cfg1.get("failsafe_hold") is True
+            and cfg1.get("button_hysteresis") == 25, str(cfg1))
     r.check("map json reflects setters", pico.json("app get map").get("axes", [{}])[0].get("max") == 1500)
 
     bad = pico.json("app set axis 0 min 1600")  # min >= max 1500
@@ -691,7 +694,9 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     b0 = cfg2.get("buttons", [{}])[0]
     r.check("config persisted across reboot",
             a0.get("max") == 1500 and a0.get("invert") is True and cfg2.get("deadband") == 10
-            and b0.get("ch") == 9 and b0.get("th") == 1600, f"{a0}, {b0}, db={cfg2.get('deadband')}")
+            and b0.get("ch") == 9 and b0.get("th") == 1600
+            and cfg2.get("failsafe_ms") == 750 and cfg2.get("failsafe_hold") is True
+            and cfg2.get("button_hysteresis") == 25, f"{a0}, {b0}, db={cfg2.get('deadband')}")
     r.check("seq persisted across reboot", cfg2.get("seq") == saved.get("seq"),
             f"{cfg2.get('seq')} vs {saved.get('seq')}")
 
@@ -711,7 +716,9 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     b0 = cfg3.get("buttons", [{}])[0]
     r.check("reset restores defaults in RAM",
             a0.get("max") == 1811 and a0.get("invert") is False and cfg3.get("deadband") == 4
-            and b0.get("ch") == 6 and b0.get("th") == 1500, str(a0))
+            and b0.get("ch") == 6 and b0.get("th") == 1500
+            and cfg3.get("version") == 3 and cfg3.get("failsafe_ms") == 500
+            and cfg3.get("failsafe_hold") is False and cfg3.get("button_hysteresis") == 0, str(a0))
 
     sim.set_channel(0, 1811); settle(220)
     axes, btn = hid.decode()
@@ -844,13 +851,16 @@ def run_tests(sim_port, pico_port, selftest_only=False):
     print("\n== 13. PT1 smoothing: CLI, step response, flash persistence, live toggle ==")
 
     st = pico.json("app get status")
-    r.check("status reports smoothing defaults (off, 50 Hz)",
+    r.check("status reports defaults (smoothing off, 50 Hz, deadband 4, failsafe 500 ms)",
             st.get("smoothing") is False and st.get("cutoff_hz") == 50.0
-            and st.get("deadband") == 4, str(st))
+            and st.get("deadband") == 4 and st.get("failsafe_ms") == 500
+            and st.get("failsafe_hold") is False and st.get("button_hysteresis") == 0, str(st))
     cfg = pico.json("app get config")
-    r.check("config reports smoothing defaults (off, 50.0)",
+    r.check("config reports smoothing defaults (off, 50.0) and v3 fields",
             cfg.get("smoothing") is False and cfg.get("cutoff_hz") == 50.0
-            and cfg.get("version") == 2, f"v={cfg.get('version')} s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
+            and cfg.get("version") == 3 and cfg.get("failsafe_ms") == 500
+            and cfg.get("failsafe_hold") is False and cfg.get("button_hysteresis") == 0,
+            f"v={cfg.get('version')} s={cfg.get('smoothing')} c={cfg.get('cutoff_hz')}")
     seq_before = cfg.get("seq", 0)
 
     bad = pico.json("app set cutoff 0")
@@ -1285,6 +1295,107 @@ def run_tests(sim_port, pico_port, selftest_only=False):
             st.get("link_active") is True and st.get("mode") == "gamepad"
             and axes[0] == expected_axis(CRSF_CENTER, 200, 1700, True) and btn == 0,
             f"link={st.get('link_active')} axes0={axes[0]} btn={btn:#x}")
+
+    # ---------------------------------------------------------------- 17
+    print("\n== 17. configurable failsafe timeout/hold and button hysteresis ==")
+    pico.json("app reset")  # RAM factory defaults: known calibration for this section
+    sim.set_mode("good"); neutral(); settle(150)
+    st = pico.json("app get status")
+    r.check("status reports failsafe/hysteresis defaults",
+            st.get("failsafe_ms") == 500 and st.get("failsafe_hold") is False
+            and st.get("button_hysteresis") == 0,
+            f"fs={st.get('failsafe_ms')} hold={st.get('failsafe_hold')} h={st.get('button_hysteresis')}")
+
+    for cmd, label in (("app set failsafe 99", "failsafe 99"),
+                       ("app set failsafe 5001", "failsafe 5001"),
+                       ("app set failsafe abc", "failsafe abc"),
+                       ("app set failsafe_hold maybe", "failsafe_hold maybe"),
+                       ("app set hysteresis -1", "hysteresis -1"),
+                       ("app set hysteresis 501", "hysteresis 501")):
+        bad = pico.json(cmd)
+        r.check(f"invalid {label} rejected", bad.get("type") == "error", str(bad))
+
+    # --- configurable failsafe timeout: silent for <1500 ms stays active ---
+    rep = pico.json("app set failsafe 1500")
+    r.check("app set failsafe 1500 accepted (native ok)", rep == {"type": "ok"}, str(rep))
+    st = pico.json("app get status")
+    r.check("status reflects failsafe_ms 1500",
+            st.get("failsafe_ms") == 1500 and st.get("failsafe_hold") is False, str(st.get("failsafe_ms")))
+    sim.set_channel(0, 1811); sim.set_channel(2, 1811); settle(150)
+    axes, _ = hid.decode()
+    r.check("before silence X=32767, Z=32767 (timeout test)",
+            axes[0] == 32767 and axes[2] == 32767, str(axes))
+    sim.set_mode("silent"); settle(750)
+    st = pico.json("app get status")
+    axes, _ = hid.decode()
+    r.check("custom 1500 ms timeout: link active and HID sticks held at ~750 ms silence",
+            st.get("link_active") is True and axes[0] == 32767 and axes[2] == 32767,
+            f"link={st.get('link_active')} age={st.get('last_packet_age_ms')} axes={axes}")
+    settle(950)  # total ~1.7 s > configured 1500 ms
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("custom 1500 ms timeout: failsafe after >1500 ms silence",
+            st.get("link_active") is False and st.get("last_packet_age_ms") == 1501
+            and axes == [0, 0, -32767, 0, 0, 0] and btn == 0,
+            f"link={st.get('link_active')} age={st.get('last_packet_age_ms')} axes={axes} btn={btn}")
+    sim.set_mode("good"); settle(200)
+    st = pico.json("app get status")
+    r.check("recovery after custom-timeout failsafe", st.get("link_active") is True, str(st.get("link_active")))
+
+    # --- failsafe hold: keeps the last output while silent ---
+    rep = pico.json("app set failsafe 500")
+    rep2 = pico.json("app set failsafe_hold 1")
+    st = pico.json("app get status")
+    r.check("failsafe 500 + hold on accepted and reported",
+            rep == {"type": "ok"} and rep2 == {"type": "ok"}
+            and st.get("failsafe_ms") == 500 and st.get("failsafe_hold") is True,
+            f"ms={st.get('failsafe_ms')} hold={st.get('failsafe_hold')}")
+    sim.set_channel(0, 1811); sim.set_channel(2, 172); sim.set_channel(6, 1800); settle(200)
+    axes, btn = hid.decode()
+    r.check("hold armed: active output X=32767, Z=-32767, buttons 0+10 pressed",
+            axes[0] == 32767 and axes[2] == -32767 and (btn & 0x401) == 0x401,
+            f"axes={axes} btn={btn:#x}")
+    sim.set_mode("silent"); settle(750)
+    st = pico.json("app get status")
+    axes, btn = hid.decode()
+    r.check("failsafe hold: silent >500 ms keeps last sticks/buttons (not safe axes)",
+            st.get("link_active") is False and axes[0] == 32767 and axes[2] == -32767
+            and (btn & 0x401) == 0x401,
+            f"link={st.get('link_active')} axes={axes} btn={btn:#x}")
+    sim.set_channel(0, 172); sim.set_channel(6, 992); settle(250)
+    axes, btn = hid.decode()
+    r.check("failsafe hold: stale input change does not leak through",
+            axes[0] == 32767 and (btn & 0x401) == 0x401, f"axes={axes} btn={btn:#x}")
+    rep = pico.json("app set failsafe_hold 0"); settle(80)
+    axes, btn = hid.decode()
+    r.check("failsafe hold off: safe failsafe resumes immediately",
+            rep == {"type": "ok"} and axes == [0, 0, -32767, 0, 0, 0] and btn == 0,
+            f"rep={rep} axes={axes} btn={btn:#x}")
+    sim.set_mode("good"); neutral(); settle(200)
+
+    # --- button hysteresis: chatter around the threshold is suppressed ---
+    rep = pico.json("app set hysteresis 25")
+    r.check("app set hysteresis 25 accepted (native ok)", rep == {"type": "ok"}, str(rep))
+    sim.set_channel(6, 1505); settle(150)  # released state: 1505 <= 1500+25 -> released
+    _, btn = hid.decode()
+    r.check("hysteresis: 1505 from released state stays released", (btn & 0x401) == 0, f"{btn:#x}")
+    sim.set_channel(6, 1526); settle(150)  # > 1525 -> presses buttons 0 and 10
+    _, btn = hid.decode()
+    r.check("hysteresis: 1526 presses buttons 0 and 10", (btn & 0x401) == 0x401, f"{btn:#x}")
+    sim.set_channel(6, 1505); settle(150)  # inside the band while pressed -> stays pressed
+    _, btn = hid.decode()
+    r.check("hysteresis: 1505 while pressed stays pressed (no chatter)", (btn & 0x401) == 0x401, f"{btn:#x}")
+    sim.set_channel(6, 1474); settle(150)  # <= 1500-25 -> releases
+    _, btn = hid.decode()
+    r.check("hysteresis: 1474 releases", (btn & 0x401) == 0, f"{btn:#x}")
+    sim.set_channel(6, 1502); settle(150)  # inside the band from released -> stays released
+    _, btn = hid.decode()
+    r.check("hysteresis: 1502 from released state stays released", (btn & 0x401) == 0, f"{btn:#x}")
+    pico.json("app set hysteresis 0")
+    sim.set_channel(6, 1501); settle(150)
+    _, btn = hid.decode()
+    r.check("hysteresis 0: 1501 presses (upstream single threshold)", (btn & 0x401) == 0x401, f"{btn:#x}")
+    neutral(); settle(150)
 
     # Leave the device with saved factory defaults for the next run.
     rst = pico.json("app reset")

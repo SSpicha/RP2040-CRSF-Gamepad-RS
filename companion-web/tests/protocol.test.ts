@@ -187,7 +187,13 @@ test("protocol detection distinguishes the fork from upstream 1.0", () => {
 });
 
 test("settings validation mirrors firmware ranges", () => {
-  assert.deepEqual(validateSettings("50.0", "4", true), { cutoff: 50, deadband: 4, errors: [] });
+  assert.deepEqual(validateSettings("50.0", "4", true), {
+    cutoff: 50,
+    deadband: 4,
+    failsafeMs: 500,
+    hysteresis: 0,
+    errors: [],
+  });
   assert.deepEqual(validateSettings("0.1", "0", true).errors, []);
   assert.deepEqual(validateSettings("1000", "1000", true).errors, []);
   assert.equal(validateSettings("0.05", "4", true).errors.length, 1);
@@ -198,6 +204,31 @@ test("settings validation mirrors firmware ranges", () => {
   assert.equal(validateSettings("50", "4.5", true).errors.length, 1);
   // Non-fork firmware: deadband is not sent, so its draft is not validated.
   assert.deepEqual(validateSettings("50", "nonsense", false).errors, []);
+
+  // Fork settings: failsafe timeout 100–5000 ms and button hysteresis 0–500.
+  const fork = validateSettings("50.0", "4", true, "1500", "25");
+  assert.deepEqual(fork.errors, []);
+  assert.equal(fork.failsafeMs, 1500);
+  assert.equal(fork.hysteresis, 25);
+  assert.deepEqual(validateSettings("50", "4", true, "100", "0").errors, []);
+  assert.deepEqual(validateSettings("50", "4", true, "5000", "500").errors, []);
+  for (const [f, h, re] of [
+    ["99", "0", /Failsafe timeout/],
+    ["5001", "0", /Failsafe timeout/],
+    ["500.5", "0", /Failsafe timeout/],
+    ["abc", "0", /Failsafe timeout/],
+    ["500", "-1", /hysteresis/],
+    ["500", "501", /hysteresis/],
+    ["500", "1.5", /hysteresis/],
+  ] as const) {
+    const res = validateSettings("50", "4", true, f, h);
+    assert.ok(
+      res.errors.some((e) => re.test(e)),
+      `${f}/${h} accepted: ${res.errors.join("; ")}`,
+    );
+  }
+  // Upstream firmware: fork-only drafts are ignored, not validated.
+  assert.deepEqual(validateSettings("50", "nonsense", false, "0", "9999").errors, []);
 });
 
 test("formatCutoff prints one decimal like the firmware JSON", () => {

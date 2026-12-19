@@ -18,6 +18,14 @@ export const SMOOTHING_CUTOFF_MIN = 0.1;
 export const SMOOTHING_CUTOFF_MAX = 1000;
 export const DEADBAND_MIN = 0;
 export const DEADBAND_MAX = 1000;
+/** Fork: configurable failsafe timeout (no RC frame for longer -> failsafe). */
+export const FAILSAFE_MS_MIN = 100;
+export const FAILSAFE_MS_MAX = 5000;
+export const DEFAULT_FAILSAFE_MS = 500;
+/** Fork: button hysteresis half-band in raw counts (0 = single threshold). */
+export const HYSTERESIS_MIN = 0;
+export const HYSTERESIS_MAX = 500;
+export const DEFAULT_HYSTERESIS = 0;
 export const TELEMETRY_MIN_MS = 50;
 export const TELEMETRY_MAX_MS = 2000;
 
@@ -146,13 +154,22 @@ export function buildMapPayload(axes: AxisMapping[], buttons: ButtonMapping[]): 
 export interface SettingsValidation {
   cutoff: number;
   deadband: number;
+  failsafeMs: number;
+  hysteresis: number;
   errors: string[];
 }
 
+/**
+ * Validate the settings drafts. When `checkForkFields` is true (fork firmware)
+ * the deadband, failsafe timeout (100–5000 ms) and button hysteresis (0–500)
+ * are validated too; upstream firmware only knows cutoff and smoothing.
+ */
 export function validateSettings(
   cutoffText: string,
   deadbandText: string,
-  checkDeadband: boolean,
+  checkForkFields: boolean,
+  failsafeText = String(DEFAULT_FAILSAFE_MS),
+  hysteresisText = String(DEFAULT_HYSTERESIS),
 ): SettingsValidation {
   const errors: string[] = [];
   const cutoff = Number(cutoffText);
@@ -160,10 +177,24 @@ export function validateSettings(
     errors.push(`Cutoff must be ${SMOOTHING_CUTOFF_MIN}–${SMOOTHING_CUTOFF_MAX} Hz`);
   }
   const deadband = Number(deadbandText);
-  if (checkDeadband && (!Number.isInteger(deadband) || deadband < DEADBAND_MIN || deadband > DEADBAND_MAX)) {
+  if (checkForkFields && (!Number.isInteger(deadband) || deadband < DEADBAND_MIN || deadband > DEADBAND_MAX)) {
     errors.push(`Deadband must be an integer ${DEADBAND_MIN}–${DEADBAND_MAX}`);
   }
-  return { cutoff, deadband, errors };
+  const failsafeMs = Number(failsafeText);
+  if (
+    checkForkFields &&
+    (!Number.isInteger(failsafeMs) || failsafeMs < FAILSAFE_MS_MIN || failsafeMs > FAILSAFE_MS_MAX)
+  ) {
+    errors.push(`Failsafe timeout must be an integer ${FAILSAFE_MS_MIN}–${FAILSAFE_MS_MAX} ms`);
+  }
+  const hysteresis = Number(hysteresisText);
+  if (
+    checkForkFields &&
+    (!Number.isInteger(hysteresis) || hysteresis < HYSTERESIS_MIN || hysteresis > HYSTERESIS_MAX)
+  ) {
+    errors.push(`Button hysteresis must be an integer ${HYSTERESIS_MIN}–${HYSTERESIS_MAX}`);
+  }
+  return { cutoff, deadband, failsafeMs, hysteresis, errors };
 }
 
 export function formatCutoff(value: number | null | undefined): string {
@@ -242,6 +273,9 @@ export function demoFrame(elapsedMs: number, tick: number): DemoFrame {
     smoothing: true,
     cutoff_hz: 45,
     deadband: 4,
+    failsafe_ms: DEFAULT_FAILSAFE_MS,
+    failsafe_hold: false,
+    button_hysteresis: DEFAULT_HYSTERESIS,
     loop0_hz: 1000,
     loop1_hz: 250 + Math.round(Math.sin(t / 2300) * 18),
     process_avg_us: 22 + Math.round(Math.sin(t / 1500) * 6),

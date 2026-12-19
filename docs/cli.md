@@ -22,15 +22,18 @@ These return `{"type":"ok"}` and change RAM only; persist with `app save`.
 |---|---|
 | `app ping` | `{"type":"pong"}` |
 | `app get proto` | `{"type":"proto","version":"0.2.0-fork"}` |
-| `app get status` / `app get telemetry` | status JSON (28 keys, see below); legacy `status` returns the same JSON |
+| `app get status` / `app get telemetry` | status JSON (31 keys, see below); legacy `status` returns the same JSON |
 | `app get channels` | status JSON + `"channels":[16 raw 11-bit values]` |
 | `app get map` | `{"type":"map","axes":[{ch,min,max,invert}×6],"buttons":[{idx,ch,th}×16]}` |
-| `app get config` | `{"type":"config","version":2,"seq":N,"deadband":…,"smoothing":…,"cutoff_hz":…,"axes":[…],"buttons":[…]}` |
+| `app get config` | `{"type":"config","version":3,"seq":N,"deadband":…,"smoothing":…,"cutoff_hz":…,"failsafe_ms":…,"failsafe_hold":…,"button_hysteresis":…,"axes":[…],"buttons":[…]}` |
 | `app set axis <0-5> ch\|min\|max\|invert <v>` | `{"type":"ok"}`; `ch` 0..15, `min`/`max` 0..2047 with min < max, `invert` 0/1 |
 | `app set button <0-15> ch\|th <v>` | `{"type":"ok"}`; `ch` 0..15, `th` 0..2047 |
 | `app set deadband <0-1000>` | `{"type":"ok"}` |
 | `app set smoothing 0\|1\|on\|off\|true\|false` | `{"type":"ok"}` |
 | `app set cutoff <hz>` | `{"type":"ok"}`; finite 0.1..1000 Hz |
+| `app set failsafe <100-5000>` | `{"type":"ok"}`; failsafe timeout in ms (default 500) |
+| `app set failsafe_hold 0\|1\|on\|off\|true\|false` | `{"type":"ok"}`; hold last output during failsafe (default off) |
+| `app set hysteresis <0-500>` (alias `button_hysteresis`) | `{"type":"ok"}`; button hysteresis half-band in raw counts (default 0) |
 | `app reset` | `{"type":"ok","reset":true}`; factory defaults in RAM, not saved until `app save` |
 | `app save` | `{"type":"ok","saved":true,"seq":N}`; writes config to flash (erase, write, read-back verify, `seq += 1`) |
 | `app reboot` (alias `reboot`) | `{"type":"ok","rebooting":true}` then system reset |
@@ -79,9 +82,10 @@ The companion app sends this command with a compact payload of about 540 bytes.
 
 ## `app get status` fields
 
-The status JSON has 28 keys: all 24 upstream companion-web fields plus four
-fork HID metrics. A telemetry push adds `"channels":[…]`; `app get status` and
-`app get channels` do not.
+The status JSON has 31 keys: all 24 upstream companion-web fields plus the
+fork extras (`packets`, the `hid_*` metrics and the fork settings
+`failsafe_ms`, `failsafe_hold`, `button_hysteresis`). A telemetry push adds
+`"channels":[…]`; `app get status` and `app get channels` do not.
 
 | Key | Meaning |
 |---|---|
@@ -91,8 +95,8 @@ fork HID metrics. A telemetry push adds `"channels":[…]`; `app get status` and
 | `mode` | `"gamepad"` or `"passthrough"` |
 | `packets` | fork: RC frames received since boot |
 | `packet_rate_hz` | RC frames per second in the last 1 s window |
-| `link_active` | true if the newest RC frame is younger than 500 ms |
-| `last_packet_age_ms` | age of the newest RC frame; `501` while inactive |
+| `link_active` | true if the newest RC frame is at most `failsafe_ms` old (default 500 ms) |
+| `last_packet_age_ms` | age of the newest RC frame; `failsafe_ms + 1` while inactive (`501` by default) |
 | `link_quality_pct` | upstream formula, see below |
 | `rf_stats_valid` | true if a `LinkStatistics` frame arrived within 2 s |
 | `rf_lq_pct` | last uplink link quality from `LinkStatistics` (kept after expiry) |
@@ -102,6 +106,9 @@ fork HID metrics. A telemetry push adds `"channels":[…]`; `app get status` and
 | `smoothing` | bool |
 | `cutoff_hz` | one decimal, e.g. `50.0` |
 | `deadband` | raw counts |
+| `failsafe_ms` | fork: failsafe timeout in ms (100–5000, default 500) |
+| `failsafe_hold` | fork: `true` = hold last output during failsafe, `false` = safe axes (default) |
+| `button_hysteresis` | fork: button hysteresis half-band in raw counts (0–500, default 0) |
 | `loop0_hz` | fork: HID tick rate; upstream: core 0 loop rate |
 | `loop1_hz` | fork: UART reads with data per second; upstream: core 1 loop rate |
 | `process_avg_us`, `process_p95_us`, `process_max_us` | fork: snapshot + PT1 + HID report build (max/p95/avg over up to 64 samples per 1 s window); upstream: axis/button processing |
@@ -136,6 +143,30 @@ inactive, the HID report is the failsafe report (`[0, 0, -32767, 0, 0, 0]`,
 no buttons) and the filter state is reset to it, so recovery ramps from the
 failsafe axis values instead of a stale state.
 
+## Failsafe and button hysteresis
+
+- **Timeout**: the link is active while the newest RC frame is at most
+  `failsafe_ms` old (100–5000 ms, default 500). Strictly older (or no frame
+  since boot) is failsafe. With the default timeout the behaviour matches
+  upstream (`link_active` false after >500 ms, `last_packet_age_ms` 501).
+- **Safe failsafe** (`failsafe_hold = false`, default): the HID report is
+  `[0, 0, -32767, 0, 0, 0]` with all buttons released; the PT1 state and
+  button hysteresis state are reset to it, so recovery ramps from the safe
+  values.
+- **Hold failsafe** (`failsafe_hold = true`): once an active report has been
+  emitted, failsafe holds the last axes and button bitmask unchanged (the PT1
+  state is kept, so recovery continues from the held values without a jump;
+  stale channel changes do not leak through). Before the first active report
+  it emits the safe report. Turning hold off while the link is stale returns
+  to the safe report immediately.
+- **Button hysteresis**: with `button_hysteresis = h` (0–500 counts, default
+  0) a released button presses when `raw > th + h` and a pressed button stays
+  pressed while `raw > th - h` (releases at `raw <= th - h`), so values in the
+  band `[th - h, th + h]` keep their state. `h = 0` is the upstream rule
+  `raw > th`. Thresholds are still 900..1900 for `app set map` / upstream
+  commands; the fork-native `app set button <idx> th <v>` accepts 0..2047.
+  Failsafe resets the pressed state (safe mode) or holds it (hold mode).
+
 ## Passthrough mode (`serialpassthrough`)
 
 Replies with the upstream text line `Entering Passthrough mode...`, switches
@@ -156,12 +187,13 @@ Exit is automatic, back into gamepad mode at 420000 baud, by MCU reset on:
 
 Validation: `min < max`, calibration 0..2047, axis/button/channel indices in
 range, deadband 0..1000, cutoff finite 0.1..=1000 Hz, map thresholds
-900..1900.
+900..1900, failsafe timeout 100..=5000 ms, button hysteresis 0..=500 counts.
 
-Flash record: magic `CRSF`, version 2, `seq`, 99 bytes total (deadband, axes,
-buttons, smoothing flag, f32 cutoff, CRC32). The last two 4 KiB sectors of the
-2 MiB flash (`0x1FE000`, `0x1FF000`) form an append-only log: each sector has
-32 slots of 128 bytes holding one record each.
+Flash record: magic `CRSF`, version 3, `seq`, 104 bytes total (deadband, axes,
+buttons, smoothing flag, f32 cutoff, u16 failsafe_ms, u16 button_hysteresis,
+u8 failsafe_hold, CRC32). The last two 4 KiB sectors of the 2 MiB flash
+(`0x1FE000`, `0x1FF000`) form an append-only log: each sector has 32 slots of
+128 bytes holding one record each.
 
 - A save scans both sectors, picks the newest valid record (highest `seq`,
   CRC32 and field validation) and programs the next erased slot of that
@@ -182,5 +214,8 @@ buttons, smoothing flag, f32 cutoff, CRC32). The last two 4 KiB sectors of the
   Fork-native setters only touch RAM, so a failed `app save` leaves the
   unsaved values in RAM (and the previous saved record in flash).
 - Backward compatible: records written by the previous single-record layout at
-  offset 0 of a sector are read as slot 0, and legacy 94-byte version 1
-  records are still decoded (migrated with smoothing off / 50 Hz defaults).
+  offset 0 of a sector are read as slot 0; legacy 94-byte version 1 records
+  are decoded with smoothing off / 50 Hz defaults, and legacy 99-byte version
+  2 records are decoded with `failsafe_ms = 500`, `failsafe_hold = false`,
+  `button_hysteresis = 0` (axes/buttons/deadband/smoothing/cutoff and `seq`
+  are preserved).

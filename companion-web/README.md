@@ -19,8 +19,9 @@ demo mode (`?demo=1`) simulates a device without hardware.
 - **Telemetry cards**: all 24 upstream companion-web status fields (link
   quality, RF LQ/RSSI/SNR, packet rate, ages, loop/process metrics, transport
   counters, free memory) plus the fork extras (`packets`, `hid_hz`,
-  `hid_jitter_max_us`, `hid_missed_ticks`), with `link_quality_pct` and
-  RF-stat freshness formulas matching the firmware.
+  `hid_jitter_max_us`, `hid_missed_ticks`, `failsafe_ms`, `failsafe_hold`,
+  `button_hysteresis`), with `link_quality_pct` and RF-stat freshness formulas
+  matching the firmware.
 - **Telemetry history**: sparklines for link quality, RF LQ, RSSI and HID
   jitter (last 90 telemetry samples) with current/min/max values.
 - **Live preview**: gamepad schematic driven by the mapped channels (left
@@ -34,6 +35,11 @@ demo mode (`?demo=1`) simulates a device without hardware.
   - PT1 smoothing on/off and cutoff 0.1–1000 Hz (`app set smoothing`,
     `app set cutoff`, saved with `app save`);
   - deadband 0–1000 raw counts (`app set deadband`);
+  - failsafe timeout 100–5000 ms (`app set failsafe`, default 500), failsafe
+    hold-last-output toggle (`app set failsafe_hold 1|0`, default off = safe
+    axes `[0,0,-32767,0,0,0]` / buttons released) and button hysteresis 0–500
+    counts (`app set hysteresis`, default 0 = single threshold `raw > th`;
+    with `h` a button presses above `th+h` and releases at/below `th-h`);
   - `Save to flash` (`app save`), `Factory reset` (`app reset` + `app save`),
     `Reboot device` (`reboot`) and `Bootloader (DFU)` (`dfu`).
   - On upstream `1.0` firmware the app uses the legacy `set smoothing on|off`
@@ -95,7 +101,7 @@ npm run preview        # serve the production build locally
 ```
 
 `npm run build` inlines JavaScript and CSS into one self-contained
-`dist/index.html` (`vite-plugin-singlefile`), ~199 kB (63 kB gzip).
+`dist/index.html` (`vite-plugin-singlefile`), ~201 kB (64 kB gzip).
 A copy of the latest build is kept at `companion-app.html` for opening
 directly. The README screenshot (`../docs/images/companion-web.png`) is a
 headless Chromium capture of `dist/index.html?demo=1` at 1440 px width.
@@ -145,7 +151,9 @@ Firefox and Safari do not implement Web Serial; demo mode still works there.
 
 Based on the `companion-web` app from
 [SSpicha/RP2040-CRSF-to-USB-Gamepad](https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad),
-updated for the Rust fork: fork status fields, smoothing/cutoff/deadband
-controls, device actions, client-side validation, ack/error handling, Web
-Serial service tests, corrected axis order/labels, demo mode via `?demo=1`,
-and a Vite 8 / single-file build.
+updated for the Rust fork: fork status fields, smoothing/cutoff/deadband,
+failsafe and button-hysteresis controls, device actions, client-side
+validation, ack/error handling, Web Serial service tests, corrected axis
+order/labels, demo mode via `?demo=1`, calibration wizard, axis presets, map
+JSON import/export, telemetry history sparklines, Gamepad API HID test and a
+Vite 8 / single-file build.

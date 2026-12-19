@@ -52,6 +52,12 @@ export interface DeviceStatus {
   hid_hz?: number;
   hid_jitter_max_us?: number;
   hid_missed_ticks?: number;
+  /** Configurable failsafe timeout in ms (default 500). */
+  failsafe_ms?: number;
+  /** true: failsafe holds the last output instead of the safe axes. */
+  failsafe_hold?: boolean;
+  /** Button hysteresis half-band in raw counts (0 = single threshold). */
+  button_hysteresis?: number;
 }
 
 export interface MapPayload {

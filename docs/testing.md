@@ -3,15 +3,18 @@
 ## Host unit tests (`crsf-core`)
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 48 tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 53 tests
 cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
 The `no_std` logic crate is tested on the host: CRSF framing/CRC and
 `LinkStatistics` decoding, axis mapping/deadband/invert, HID report building
-and buttons, failsafe, PT1 smoothing, config codec v1/v2 round-trip and
-validation, the append-only config log (appends without erasing until both
+and buttons, failsafe (configurable timeout, safe vs hold-last output, state
+reset/recovery), PT1 smoothing, button hysteresis (band hold/release, h = 0
+single threshold, state reset on safe failsafe), config codec v1/v2/v3
+round-trip and validation (including v2→v3 migration with failsafe/hysteresis
+defaults), the append-only config log (appends without erasing until both
 sectors fill, sector reuse/erase, legacy v1 and single-record layout
 compatibility, torn/corrupt records), JSON status/config/map formatting,
 `link_quality_pct` formulas, `app set map` parsing, passthrough baud parsing
@@ -36,11 +39,12 @@ npm run build         # tsc -b + vite build -> dist/index.html (single file)
 ```
 
 - `tests/protocol.test.ts` — axis order, default/custom map payload,
-  validation rules, clone helpers, fork protocol detection, settings ranges,
-  cutoff/uptime formatting, tone helpers, demo frames, axis presets
-  (AETR/TAER), calibration capture/apply rules, map JSON export/import
-  round-trip and rejections, telemetry history capping and sparkline
-  geometry.
+  validation rules, clone helpers, fork protocol detection, settings ranges
+  (cutoff, deadband, failsafe timeout 100–5000 ms, button hysteresis 0–500;
+  fork-only drafts ignored for upstream firmware), cutoff/uptime formatting,
+  tone helpers, demo frames, axis presets (AETR/TAER), calibration
+  capture/apply rules, map JSON export/import round-trip and rejections,
+  telemetry history capping and sparkline geometry.
 - `tests/serialService.test.ts` — newline-delimited JSON parsing, split
   chunks, `# ` prompt stripping, plain text lines, parse errors,
   `sendAndWait` matching/timeout/disconnect, `onClosed`, stale watchdog.
@@ -53,7 +57,9 @@ bars, gamepad preview (Mode 2 / Mode 1 labels switch), calibration wizard
 editor), TAER preset (X←CH2, Z←CH1, RX←CH4), mapping editor and console.
 The Gamepad API panel shows an explanatory placeholder when no controller is
 present; with the Pico connected it lists the Windows gamepad and its live
-axes/buttons once the controller sends input.
+axes/buttons once the controller sends input. The fork settings controls
+(failsafe timeout, failsafe hold toggle, button hysteresis) render in demo
+mode with the demo status values 500 ms / unchecked / 0 counts.
 
 ## Hardware simulator harness (`tools/crsf_debug.py`)
 
@@ -71,7 +77,7 @@ for passthrough scenarios also adapter RX ← GP0. Do not drive GP1 from the
 adapter and a real receiver at the same time.
 
 ```powershell
-python tools\crsf_debug.py --sim COMx      # full hardware run (182 checks)
+python tools\crsf_debug.py --sim COMx      # full hardware run (210 checks)
 python tools\crsf_debug.py --selftest      # encoder checks only, no hardware
 ```
 
@@ -88,15 +94,17 @@ Scenarios:
 8. Garbage/noise prefix before valid frames: parser resyncs.
 9. Stream rates 50 Hz and 250 Hz.
 10. CLI sanity + HID rate after the whole run.
-11. Config: setters, live HID remap (clamp+invert, button move), JSON
-    validation errors, `app save`, `app reboot`, persistence across reboot,
+11. Config: setters (incl. failsafe 750 ms, failsafe hold on, hysteresis 25),
+    live HID remap (clamp+invert, button move), JSON validation errors,
+    `app save`, `app reboot`, persistence of all fields across reboot,
     `app reset` + save defaults + HID default mapping.
 12. Passthrough: bad-baud rejection, `serialpassthrough 420000` reply, exact
     raw bytes both directions at 420000, failsafe HID at 1 kHz, idle watchdog
     reboot at ~5 s, gamepad restore; `serialpassthrough 0 115200` exact bytes
     at 115200; CDC close → reboot → CRSF/HID restored.
-13. PT1 smoothing: default config/status fields (off, 50 Hz), invalid
-    smoothing/cutoff rejection, legacy `set smoothing on` / `set cutoff 5`
+13. PT1 smoothing: default config/status fields (off, 50 Hz, version 3,
+    failsafe 500 ms/hold off/hysteresis 0), invalid smoothing/cutoff
+    rejection, legacy `set smoothing on` / `set cutoff 5`
     text replies, step response (many intermediate HID values, monotonic,
     settles at full scale, both directions), `app save` + `app reboot`
     persistence, live disable → instant step, `app reset` defaults.
@@ -117,8 +125,18 @@ Scenarios:
     JSON) without changing saved config; `app set defaults` ack + auto-save,
     restores mapping/buttons/thresholds and keeps calibration/deadband/smoothing.
 16. `exit` → `Rebooting...` + reboot; auto-saved map/calibration/defaults
-    persist across the reboot and HID uses them after recovery; cleanup
-    `app reset` + `app save` leaves factory defaults saved.
+    persist across the reboot and HID uses them after recovery.
+17. Configurable failsafe + button hysteresis: status default fields;
+    rejection of out-of-range/invalid `failsafe` (99, 5001, abc),
+    `failsafe_hold` (maybe) and `hysteresis` (−1, 501); failsafe timeout
+    1500 ms keeps `link_active` true and holds X/Z at ~750 ms of silence and
+    enters failsafe after >1500 ms (`last_packet_age_ms` 1501, safe axes),
+    then recovers; hold mode keeps X=32767/Z=−32767/buttons 0x401 through
+    silence and ignores stale input changes; turning hold off immediately
+    restores the safe report; hysteresis 25 keeps 1505 released, presses at
+    1526 (buttons 0+10), stays pressed at 1505, releases at 1474, stays
+    released at 1502 from the released state; hysteresis 0 presses at 1501.
+    Cleanup `app reset` + `app save` leaves factory defaults saved.
 
 ### Latest verified results
 
@@ -128,9 +146,10 @@ earlier run cannot leak into the results; serial writes use a timeout so a
 stalled USB CDC endpoint fails fast instead of hanging the run.
 
 RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
-205,824 B, SHA256 `BEA18731…`:
+209,408 B, SHA256 `652DFBB2…`:
 
-- **182/182** harness checks (≈40 s), **48/48** host unit tests, `hid_hz=1000–1001`,
+- **210/210** harness checks (two consecutive runs), **53/53** host unit
+  tests, 22/22 companion Node tests, `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
   The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
   the newest report; a separate sender task awaits the host), so windows
@@ -143,24 +162,39 @@ RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
   (every 32nd save) erases a 4 KiB sector (~25 ms). Upstream-format mutating
   commands roll the RAM config back and reply `flash_write_failed` if the
   flash write fails.
-- Config log on hardware (verified on the previous build `34c55f6`, same
-  codec/planner): after flashing over a legacy single-record sector
+- Config log on hardware (verified on build `34c55f6`; log layout/planner
+  unchanged since): after flashing over a legacy single-record sector
   (`seq 186`) the firmware loaded it and appended saves 187..217 into the
   same sector with no erase (31 consecutive appends); save 218 triggered the
-  predicted sector reuse + erase (~25 ms stall), and the full 182-check
-  harness then passed with wraps, `app save` persistence and `app reboot`
-  checks.
+  predicted sector reuse + erase (~25 ms stall), and the full harness then
+  passed with wraps, `app save` persistence and `app reboot` checks.
+- Failsafe/hysteresis on hardware (section 17): `app set failsafe 1500` kept
+  the link active with X=Z=32767 through ~750 ms of silence and reported
+  failsafe at age 1501 ms with safe axes after ~1.7 s; `app set
+  failsafe_hold 1` held X=32767, Z=−32767 and buttons 0x401 through 1 s of
+  silence while stale channel changes did not leak, and `app set
+  failsafe_hold 0` switched back to `[0,0,-32767,0,0,0]` on the next report;
+  hysteresis 25 pressed at 1526, stayed pressed at 1505, released at 1474,
+  stayed released at 1502 from the released state, and hysteresis 0 pressed
+  at 1501. Invalid values (`failsafe` 99/5001/abc, `failsafe_hold` maybe,
+  `hysteresis` −1/501) were rejected with errors.
 - PT1 smoothing at 5 Hz yields 16 distinct intermediate HID values per 200 ms
   step (`0 → 3813 → 13400 → 19405 → … → 32766`), monotonic in both directions,
   persists across `app save`/`app reboot`, and disabling it makes the next
   step instant.
-- v1→v2 flash migration was verified on the first boot (v1 record seq 8
+- v1→v2 flash migration was verified on an earlier build (v1 record seq 8
   decoded as version 2, `smoothing=false`, `cutoff_hz=50.0`, axes/buttons
-  preserved).
+  preserved). v2→v3 migration was verified when flashing this build over the
+  previous firmware's saved record: version-2 `seq 316` decoded as version 3
+  with `seq 316` and `deadband 4`, smoothing off, `failsafe_ms=500`,
+  `failsafe_hold=false`, `button_hysteresis=0`, and the status JSON reported
+  the new fields immediately.
 - Passthrough at 420000 and 115200 baud: 65/65 raw bytes exact at 420000,
   60/60 and 62/62 at 115200; idle watchdog reboot at 5.05 s; CDC-close exit at
   0.94 s.
-- CLI compatibility: status reports all 24 upstream keys + 4 fork keys;
+- CLI compatibility: status reports all 24 upstream keys + fork extras
+  (`packets`, `hid_hz`, `hid_jitter_max_us`, `hid_missed_ticks`,
+  `failsafe_ms`, `failsafe_hold`, `button_hysteresis` = 31 keys);
   injected `LinkStatistics` frames appear as `rf_lq_pct=90`,
   `rf_uplink_rssi_dbm=-72`, `rf_uplink_snr_db=-6` and feed
   `link_quality_pct` (falls back to rate/age and expires after 2 s); telemetry

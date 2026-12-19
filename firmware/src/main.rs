@@ -28,8 +28,8 @@ use crsf_core::{
     build_report_smoothed, config_json, cutoff_tenths, decode_config, encode_config, map_json,
     parse_map_json, parse_passthrough_baud, reset_mapping, status_json, status_led_color, Channels,
     Config, ConfigLogPlan, ConfigLogPlanner, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats,
-    Smoother, CONFIG_SLOTS_PER_SECTOR, CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ, CUTOFF_MIN_HZ,
-    DEFAULT_CONFIG, PROTO,
+    Smoother, BUTTON_HYSTERESIS_MAX, CONFIG_SLOTS_PER_SECTOR, CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ,
+    CUTOFF_MIN_HZ, DEFAULT_CONFIG, FAILSAFE_MS_MAX, FAILSAFE_MS_MIN, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -610,11 +610,12 @@ async fn led_task(
     let mut last: Option<LedColor> = None;
     loop {
         let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
-        let active = snapshot().is_active();
+        let cfg = config();
+        let active = snapshot().is_active_with(cfg.failsafe_ms as u64);
         let color = status_led_color(
             PT_ACTIVE.load(Ordering::Relaxed),
             active,
-            config().smoothing,
+            cfg.smoothing,
             now_ms,
         );
         if last != Some(color) {
@@ -727,6 +728,14 @@ fn parse_switch(value: &str) -> Result<bool, &'static str> {
     }
 }
 
+fn parse_bool(value: &str, err: &'static str) -> Result<bool, &'static str> {
+    match value {
+        "1" | "on" | "true" => Ok(true),
+        "0" | "off" | "false" => Ok(false),
+        _ => Err(err),
+    }
+}
+
 fn apply_set(line: &str) -> Result<(), &'static str> {
     let mut it = line.split_whitespace();
     let _ = it.next(); // "app"
@@ -809,6 +818,23 @@ fn apply_set(line: &str) -> Result<(), &'static str> {
         }
         (Some("cutoff"), Some(value)) => {
             cfg.cutoff_hz = parse_cutoff(value)?;
+        }
+        (Some("failsafe"), Some(value)) => {
+            let v: i32 = value.parse().map_err(|_| "bad failsafe")?;
+            if !(FAILSAFE_MS_MIN as i32..=FAILSAFE_MS_MAX as i32).contains(&v) {
+                return Err("bad failsafe");
+            }
+            cfg.failsafe_ms = v as u16;
+        }
+        (Some("failsafe_hold"), Some(value)) => {
+            cfg.failsafe_hold = parse_bool(value, "bad failsafe_hold")?;
+        }
+        (Some("hysteresis") | Some("button_hysteresis"), Some(value)) => {
+            let v: i32 = value.parse().map_err(|_| "bad hysteresis")?;
+            if !(0..=BUTTON_HYSTERESIS_MAX as i32).contains(&v) {
+                return Err("bad hysteresis");
+            }
+            cfg.button_hysteresis = v as u16;
         }
         _ => return Err("bad set command"),
     }
