@@ -195,6 +195,10 @@ out = round(y * 32767)  clamped to -32767..32767
 - `expo_pct = 100` is a pure cubic: a stick at half deflection (16383) maps
   to ~4096 instead of 16383, softening the centre while keeping full scale at
   ±32767. The curve is odd (`apply_expo(-v) == -apply_expo(v)`).
+- The curve is evaluated in integer fixed point (Q30 for x/x²/x³, Q16 blend
+  weight) to keep the 1 kHz tick free of software-float work on the FPU-less
+  Cortex-M0+: `0%` is bit-exact, and non-zero expo stays within ±1 LSB of the
+  f32 formula (e.g. 16383 at 100% → 4095).
 - There are two profiles (index 0/1 = Profile 1/2), each with six expo values
   in HID axis order X, Y, Z, RX, RY, RZ (0–100%, default 0). Expo is applied
   after calibration and inversion.

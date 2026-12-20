@@ -500,20 +500,34 @@ pub const FAILSAFE_AXES: [i16; 6] = [0, 0, -32767, 0, 0, 0];
 /// unchanged, so the default keeps upstream parity), `100%` is a pure cubic;
 /// the curve is odd (`apply_expo(-v) == -apply_expo(v)`), keeps full scale at
 /// ±32767 and softens values near the centre.
+///
+/// Evaluated in integer fixed point (Q30 for x/x²/x³, Q16 for the blend
+/// weight), which avoids the software-float cost on the FPU-less Cortex-M0+
+/// (the f32 version added ~85 µs per 1 kHz tick with six axes at 100%; the
+/// integer curve stays within ±1 LSB of the exact f32 evaluation).
 pub fn apply_expo(v: i16, expo_pct: u8) -> i16 {
     if expo_pct == 0 {
         return v;
     }
-    let e = expo_pct.min(EXPO_MAX) as f32 / 100.0;
-    let x = v as f32 / 32767.0;
-    let y = (1.0 - e) * x + e * x * x * x;
-    let scaled = y * 32767.0;
-    let rounded = if scaled >= 0.0 {
-        scaled + 0.5
+    let pct = expo_pct.min(EXPO_MAX) as u64;
+    let neg = v < 0;
+    let a = (v as i32).unsigned_abs() as u64;
+    // x = |v| / 32767 in Q30 (1024 = 1.0), rounded to nearest.
+    let x = ((a << 30) + 16_383) / 32_767;
+    let x2 = (x * x) >> 30;
+    let x3 = (x2 * x) >> 30;
+    // e = pct / 100 in Q16.
+    let e16 = (pct * 65_536 + 50) / 100;
+    let y = (x * (65_536 - e16) + x3 * e16) >> 16;
+    let mut mag = (y * 32_767 + (1u64 << 29)) >> 30;
+    if mag > 32_767 {
+        mag = 32_767;
+    }
+    if neg {
+        -(mag as i16)
     } else {
-        scaled - 0.5
-    };
-    rounded.clamp(-32767.0, 32767.0) as i16
+        mag as i16
+    }
 }
 
 /// Expo profile currently in effect: when `profile_ch` is a channel (0..15),
@@ -533,7 +547,11 @@ pub fn active_profile(ch: &Channels, cfg: &Config) -> u8 {
     }
 }
 
-fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
+/// Map the active expo profile and channel values to the 6 HID axis targets
+/// (clamp, center, deadband, calibration, invert, expo). The 1 kHz tick caches
+/// this per channel frame and config epoch, because the mapping only changes
+/// when a new CRSF frame arrives or the configuration changes.
+pub fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
     let prof = active_profile(ch, cfg) as usize;
     let expo = &cfg.expo[prof.min(PROFILE_COUNT - 1)];
     [
@@ -571,6 +589,15 @@ fn axis_targets(ch: &Channels, cfg: &Config) -> [i16; 6] {
 pub fn buttons_mask_hysteresis(ch: &Channels, cfg: &Config, pressed: u32) -> u32 {
     let mut buttons: u32 = 0;
     let h = cfg.button_hysteresis;
+    if h == 0 {
+        // Upstream single-threshold fast path (no state needed).
+        for (i, b) in cfg.buttons.iter().enumerate() {
+            if ch.ch[b.ch] > b.th {
+                buttons |= 1 << i;
+            }
+        }
+        return buttons;
+    }
     for (i, b) in cfg.buttons.iter().enumerate() {
         let raw = ch.ch[b.ch];
         let was_pressed = pressed & (1 << i) != 0;
@@ -615,11 +642,23 @@ pub fn build_report(ch: &Channels) -> [u8; 16] {
 /// Persistent HID output state: PT1 filter state for the 6 axes (upstream
 /// `_lastValues[16]`), the previous button bitmask for hysteresis, and whether
 /// an active report has been emitted since boot / the last safe failsafe.
+///
+/// While smoothing is disabled the integer axes are tracked in `last_axes`
+/// (`f32_valid = false`) instead of mirroring them into the f32 filter state,
+/// so the default pure-integer path does no software-float work on the
+/// FPU-less Cortex-M0+. Enabling smoothing lazily seeds `last` from the
+/// current `last_axes`, preserving the "start from the current stick
+/// position" behaviour. The cutoff-dependent `rc = 1/(2π·cutoff)` is cached
+/// and only recomputed when the (clamped) cutoff changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Smoother {
     last: [f32; 6],
+    last_axes: [i16; 6],
     last_buttons: u32,
     has_output: bool,
+    f32_valid: bool,
+    rc: f32,
+    rc_cutoff: f32,
 }
 
 impl Default for Smoother {
@@ -633,8 +672,12 @@ impl Smoother {
     pub const fn new() -> Self {
         Self {
             last: [0.0; 6],
+            last_axes: [0; 6],
             last_buttons: 0,
             has_output: false,
+            f32_valid: false,
+            rc: 0.0,
+            rc_cutoff: 0.0,
         }
     }
 }
@@ -655,39 +698,73 @@ impl Smoother {
 ///   last axes and button bitmask are held unchanged (the filter state is kept,
 ///   so recovery continues from the held values without a jump). Before the
 ///   first active report the safe failsafe values are emitted.
+///
+/// Convenience wrapper that recomputes [`axis_targets`] on every call; callers
+/// that cache the axis targets (the firmware's 1 kHz tick) use
+/// [`build_report_smoothed_cached`] directly.
 pub fn build_report_smoothed(
     ch: &Channels,
     cfg: &Config,
     smoother: &mut Smoother,
     dt_s: f32,
 ) -> [u8; 16] {
+    let targets = axis_targets(ch, cfg);
+    build_report_smoothed_cached(ch, cfg, &targets, smoother, dt_s)
+}
+
+/// Stateful report builder using precomputed axis `targets` (from
+/// [`axis_targets`]). `targets` is ignored while the link is in failsafe.
+/// Buttons' hysteresis and the PT1 filter state still advance every tick.
+pub fn build_report_smoothed_cached(
+    ch: &Channels,
+    cfg: &Config,
+    targets: &[i16; 6],
+    smoother: &mut Smoother,
+    dt_s: f32,
+) -> [u8; 16] {
     if !ch.is_active_with(cfg.failsafe_ms as u64) {
         if cfg.failsafe_hold && smoother.has_output {
-            let axes: [i16; 6] =
-                core::array::from_fn(|i| smoother.last[i].clamp(-32767.0, 32767.0) as i16);
+            let axes: [i16; 6] = if smoother.f32_valid {
+                core::array::from_fn(|i| smoother.last[i].clamp(-32767.0, 32767.0) as i16)
+            } else {
+                smoother.last_axes
+            };
             return encode_report(axes, smoother.last_buttons);
         }
         smoother.last = FAILSAFE_AXES.map(|v| v as f32);
+        smoother.last_axes = FAILSAFE_AXES;
+        smoother.f32_valid = true;
         smoother.last_buttons = 0;
         smoother.has_output = false;
         return encode_report(FAILSAFE_AXES, 0);
     }
 
-    let targets = axis_targets(ch, cfg);
-    let mut axes = targets;
+    let mut axes = *targets;
     if cfg.smoothing {
+        if !smoother.f32_valid {
+            // Seed the filter from the integer state tracked while smoothing
+            // was off (or from zero-initialised state at boot).
+            for i in 0..6 {
+                smoother.last[i] = smoother.last_axes[i] as f32;
+            }
+            smoother.f32_valid = true;
+        }
         let mut cutoff = cfg.cutoff_hz;
         if !cutoff.is_finite() {
             cutoff = SMOOTHING_DEFAULT_CUTOFF_HZ;
         }
         cutoff = cutoff.clamp(CUTOFF_MIN_HZ, CUTOFF_MAX_HZ);
+        if smoother.rc_cutoff != cutoff {
+            smoother.rc_cutoff = cutoff;
+            smoother.rc = 1.0 / (2.0 * core::f32::consts::PI * cutoff);
+        }
+        let rc = smoother.rc;
         // Same degenerate-dt guard as upstream (dt > 100 ms -> nominal 1 ms).
         let dt = if dt_s.is_finite() && dt_s > 0.0 && dt_s <= 0.1 {
             dt_s
         } else {
             0.001
         };
-        let rc = 1.0 / (2.0 * core::f32::consts::PI * cutoff);
         let alpha = dt / (rc + dt);
         for i in 0..6 {
             let prev = smoother.last[i];
@@ -696,9 +773,8 @@ pub fn build_report_smoothed(
             axes[i] = v.clamp(-32767.0, 32767.0) as i16;
         }
     } else {
-        for i in 0..6 {
-            smoother.last[i] = targets[i] as f32;
-        }
+        smoother.last_axes = *targets;
+        smoother.f32_valid = false;
     }
     let buttons = buttons_mask_hysteresis(ch, cfg, smoother.last_buttons);
     smoother.last_buttons = buttons;
@@ -2303,6 +2379,127 @@ mod tests {
         let safe2 = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
         assert_eq!(axes_of(safe2), FAILSAFE_AXES);
         assert_eq!(buttons_of(safe2), 0);
+    }
+
+    #[test]
+    fn failsafe_hold_and_smoothing_toggle_work_with_integer_state() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.failsafe_hold = true;
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        raw[6] = 1800; // CH7 -> buttons 0 and 10
+        let ch = active(raw);
+        let mut sm = Smoother::new();
+        // Smoothing off: tracked as integers only, no f32 state written.
+        let r = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(r)[0], 32767);
+        assert_eq!(buttons_of(r) & 0x401, 0x401);
+        assert!(
+            sm.last == [0.0; 6],
+            "f32 filter state must stay untouched while smoothing is off"
+        );
+        // Hold with smoothing off keeps the last integer axes and buttons.
+        let stale = Channels {
+            ch: raw,
+            last_age_ms: Some(FAILSAFE_MS + 1),
+            packets: 1,
+        };
+        let held = build_report_smoothed(&stale, &cfg, &mut sm, 0.001);
+        assert_eq!(held, r);
+        // Enabling smoothing while held still emits the held report (the f32
+        // state is seeded only when the link returns).
+        cfg.smoothing = true;
+        assert_eq!(build_report_smoothed(&stale, &cfg, &mut sm, 0.001), r);
+        // Resume with the same stick position: seeded from the held axes, so
+        // the first smoothed report equals the target instead of ramping from 0.
+        let resumed = build_report_smoothed(&ch, &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(resumed)[0], 32767);
+        assert_eq!(buttons_of(resumed) & 0x401, 0x401);
+        // Disabling smoothing switches back to integer tracking; re-enabling
+        // starts from the new integer position, even if the target changed.
+        cfg.smoothing = false;
+        let mut moved = raw;
+        moved[0] = 172; // target -32767
+        let off = build_report_smoothed(&active(moved), &cfg, &mut sm, 0.001);
+        assert_eq!(axes_of(off)[0], -32767);
+        cfg.smoothing = true;
+        let on = build_report_smoothed(&active(moved), &cfg, &mut sm, 0.001);
+        assert_eq!(
+            axes_of(on)[0],
+            -32767,
+            "filter restarts from the current target"
+        );
+    }
+
+    #[test]
+    fn smoothing_recomputes_cached_rc_when_cutoff_changes() {
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1811;
+        let ch = active(raw);
+        let mut fast_cfg = DEFAULT_CONFIG;
+        fast_cfg.smoothing = true;
+        fast_cfg.cutoff_hz = 50.0;
+        let mut slow_cfg = fast_cfg;
+        slow_cfg.cutoff_hz = 5.0;
+        let seed = |rc_cutoff: f32, rc: f32| {
+            let mut s = Smoother::new();
+            s.last = [12345.5, -20000.0, 0.0, 4096.0, -1.0, 32766.0];
+            s.f32_valid = true;
+            s.rc_cutoff = rc_cutoff;
+            s.rc = rc;
+            s
+        };
+        // Pre-warmed cache for 50 Hz vs. a fresh smoother that must compute it.
+        let rc50 = 1.0 / (2.0 * core::f32::consts::PI * 50.0);
+        let mut cached = seed(50.0, rc50);
+        let mut uncached = seed(0.0, 0.0);
+        assert_eq!(
+            build_report_smoothed(&ch, &fast_cfg, &mut cached, 0.001),
+            build_report_smoothed(&ch, &fast_cfg, &mut uncached, 0.001)
+        );
+        // Same pre-warmed 50 Hz cache, but the next tick uses 5 Hz: the cached
+        // rc must be invalidated and recomputed to match a fresh computation.
+        let mut cached = seed(50.0, rc50);
+        let mut uncached = seed(0.0, 0.0);
+        assert_eq!(
+            build_report_smoothed(&ch, &slow_cfg, &mut cached, 0.001),
+            build_report_smoothed(&ch, &slow_cfg, &mut uncached, 0.001)
+        );
+    }
+
+    #[test]
+    fn cached_targets_builder_matches_wrapper() {
+        let mut cfg = DEFAULT_CONFIG;
+        cfg.smoothing = true;
+        cfg.cutoff_hz = 25.0;
+        let mut raw = [CRSF_CENTER; 16];
+        raw[0] = 1600;
+        raw[6] = 1700;
+        let ch = active(raw);
+        let mut a = Smoother::new();
+        let mut b = Smoother::new();
+        let targets = axis_targets(&ch, &cfg);
+        for tick in 1..=50 {
+            let ra = build_report_smoothed_cached(&ch, &cfg, &targets, &mut a, 0.001);
+            let rb = build_report_smoothed(&ch, &cfg, &mut b, 0.001);
+            assert_eq!(ra, rb, "tick {tick}");
+        }
+        // Cached targets are honored without recomputing the mapping/expo math.
+        let other = [32767i16, 0, 0, 0, 0, 0];
+        cfg.smoothing = false;
+        cfg.expo[0][1] = 50;
+        let mut sm = Smoother::new();
+        let r = build_report_smoothed_cached(&ch, &cfg, &other, &mut sm, 0.001);
+        assert_eq!(axes_of(r)[0], 32767);
+        assert_eq!(axes_of(r)[1], 0);
+        // Failsafe ignores the cached targets.
+        let stale = Channels {
+            ch: raw,
+            last_age_ms: Some(FAILSAFE_MS + 1),
+            packets: 1,
+        };
+        let safe = build_report_smoothed_cached(&stale, &cfg, &other, &mut sm, 0.001);
+        assert_eq!(axes_of(safe), FAILSAFE_AXES);
     }
 
     #[test]

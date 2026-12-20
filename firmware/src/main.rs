@@ -25,12 +25,12 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crsf_core::{
-    build_report_smoothed, config_json, cutoff_tenths, decode_config, encode_config, map_json,
-    parse_map_json, parse_passthrough_baud, reset_mapping, status_json, status_led_color, Channels,
-    Config, ConfigLogPlan, ConfigLogPlanner, CrsfFrame, CrsfParser, LedColor, Metrics, RfStats,
-    Smoother, BUTTON_HYSTERESIS_MAX, CONFIG_SLOTS_PER_SECTOR, CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ,
-    CUTOFF_MIN_HZ, DEFAULT_CONFIG, EXPO_MAX, FAILSAFE_MS_MAX, FAILSAFE_MS_MIN, PROFILE_CH_OFF,
-    PROFILE_COUNT, PROTO,
+    axis_targets, build_report_smoothed_cached, config_json, cutoff_tenths, decode_config,
+    encode_config, map_json, parse_map_json, parse_passthrough_baud, reset_mapping, status_json,
+    status_led_color, Channels, Config, ConfigLogPlan, ConfigLogPlanner, CrsfFrame, CrsfParser,
+    LedColor, Metrics, RfStats, Smoother, BUTTON_HYSTERESIS_MAX, CONFIG_SLOTS_PER_SECTOR,
+    CONFIG_SLOT_SIZE, CUTOFF_MAX_HZ, CUTOFF_MIN_HZ, DEFAULT_CONFIG, EXPO_MAX, FAILSAFE_MS_MAX,
+    FAILSAFE_MS_MIN, PROFILE_CH_OFF, PROFILE_COUNT, PROTO,
 };
 use defmt::{info, trace, warn};
 use embassy_executor::Spawner;
@@ -115,6 +115,9 @@ const REPORT_DESCRIPTOR: &[u8] = &[
 static CHANNELS: Mutex<CriticalSectionRawMutex, Cell<Channels>> =
     Mutex::new(Cell::new(Channels::new()));
 static CONFIG: Mutex<CriticalSectionRawMutex, Cell<Config>> = Mutex::new(Cell::new(DEFAULT_CONFIG));
+/// Bumped by every `set_config`; the 1 kHz HID tick caches the config and only
+/// re-reads (under `CONFIG`'s critical section) when this epoch changes.
+static CONFIG_EPOCH: AtomicU32 = AtomicU32::new(0);
 static CONFIG_SEQ: AtomicU32 = AtomicU32::new(0);
 
 static HID_HZ: AtomicU32 = AtomicU32::new(0);
@@ -196,6 +199,10 @@ fn config() -> Config {
 
 fn set_config(cfg: Config) {
     CONFIG.lock(|cell| cell.set(cfg));
+    CONFIG_EPOCH.store(
+        CONFIG_EPOCH.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Release,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -460,16 +467,21 @@ async fn uart_task(mut uart: BufferedUart) -> ! {
 static LAST_PACKET_MS: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
 
 /// One consistent snapshot for both HID and CLI: channels + current link age.
-fn snapshot() -> Channels {
+/// `now_ms` is the caller's already-sampled timestamp, so the 1 kHz tick does
+/// not pay for an extra `Instant::now()` inside its measured processing path.
+fn snapshot_at(now_ms: u32) -> Channels {
     let mut snap = CHANNELS.lock(|cell| cell.get());
     let rx_ms = LAST_PACKET_MS.load(Ordering::Relaxed);
     if rx_ms == 0xFFFF_FFFF {
         snap.last_age_ms = None;
     } else {
-        let now_ms = (Instant::now().as_millis() & 0xFFFF_FFFF) as u32;
         snap.last_age_ms = Some(now_ms.wrapping_sub(rx_ms) as u64);
     }
     snap
+}
+
+fn snapshot() -> Channels {
+    snapshot_at((Instant::now().as_millis() & 0xFFFF_FFFF) as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +522,14 @@ async fn hid_tick_task() -> ! {
     let mut process_idx: usize = 0;
     let mut process_count: usize = 0;
     let mut smoother = Smoother::new();
+    let mut cfg = config();
+    let mut cfg_epoch = CONFIG_EPOCH.load(Ordering::Acquire);
+    // Axis mapping/expo only changes when a new CRSF frame arrives
+    // (`snap.packets`) or the configuration changes (`cfg_epoch`), so cache the
+    // 6 targets across the 1 kHz ticks; PT1 and hysteresis still run per tick.
+    let mut targets = [0i16; 6];
+    let mut targets_packets = u32::MAX;
+    let mut targets_epoch = u32::MAX;
 
     loop {
         next += Duration::from_millis(1);
@@ -518,20 +538,37 @@ async fn hid_tick_task() -> ! {
         let now = Instant::now();
         window_loops += 1;
         let dt_us = (now - last).as_micros() as u32;
-        let dt_s = dt_us as f32 / 1_000_000.0;
         last = now;
         if dt_us > 1500 {
             window_missed += 1;
         }
         window_jitter = window_jitter.max(dt_us);
 
+        // Refresh the cached config only after set_config bumped the epoch.
+        let epoch = CONFIG_EPOCH.load(Ordering::Acquire);
+        if epoch != cfg_epoch {
+            cfg = config();
+            cfg_epoch = epoch;
+        }
+        // The PT1 dt is only needed with smoothing enabled; skip the f32
+        // conversion/division on the default integer-only path.
+        let dt_s = if cfg.smoothing {
+            dt_us as f32 / 1_000_000.0
+        } else {
+            0.0
+        };
+
         // Upstream `process_*_us` measures the axis/button processing time per
         // sample; here it is snapshot + PT1 + HID report construction. The USB
         // write happens in `hid_sender_task`.
         let t0 = Instant::now();
-        let snap = snapshot();
-        let cfg = config();
-        let report = build_report_smoothed(&snap, &cfg, &mut smoother, dt_s);
+        let snap = snapshot_at((now.as_millis() & 0xFFFF_FFFF) as u32);
+        if snap.packets != targets_packets || cfg_epoch != targets_epoch {
+            targets = axis_targets(&snap, &cfg);
+            targets_packets = snap.packets;
+            targets_epoch = cfg_epoch;
+        }
+        let report = build_report_smoothed_cached(&snap, &cfg, &targets, &mut smoother, dt_s);
         let proc_us = (Instant::now() - t0).as_micros() as u32;
         process_samples[process_idx] = proc_us;
         process_idx = (process_idx + 1) % process_samples.len();

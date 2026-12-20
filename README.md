@@ -187,7 +187,7 @@ Prerequisites: Rust stable with the `thumbv6m-none-eabi` target, `elf2uf2-rs`.
 ```powershell
 cargo fmt --all -- --check
 cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 56 host tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 59 host tests
 cargo build --release -p crsf-gamepad-rs
 elf2uf2-rs target\thumbv6m-none-eabi\release\crsf-gamepad-rs firmware.uf2
 python tools\crsf_debug.py --selftest                     # encoder self-test, no hardware
@@ -200,7 +200,7 @@ Hardware harness (Pico + USB-UART adapter on COM12 as the CRSF simulator; see
 python tools\crsf_debug.py --sim COMx      # 240 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 240/240 harness checks, 56/56 host unit tests, 23/23
+Latest verified state: 240/240 harness checks, 59/59 host unit tests, 23/23
 companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
 valid, HID 1000 Hz, 0 missed ticks). Pushing a `v*` tag runs the release
 workflow, which rebuilds `firmware.uf2` and `companion-app.html`, writes
@@ -213,7 +213,7 @@ scenario list: [docs/testing.md](docs/testing.md).
 crsf-core/       #![no_std] hardware-independent logic + host tests
 firmware/        # embassy-rp firmware (binary crsf-gamepad-rs)
 companion-web/   # web companion (React + Vite, single-file build, Node tests)
-tools/           # crsf_debug.py (simulator/HID/CLI harness), flash.py, compare_upstream.py
+tools/           # crsf_debug.py (simulator/HID/CLI harness), measure_perf.py, flash.py, compare_upstream.py
 docs/            # cli.md, testing.md, upstream-comparison.md
 ```
 

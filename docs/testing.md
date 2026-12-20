@@ -3,7 +3,7 @@
 ## Host unit tests (`crsf-core`)
 
 ```powershell
-cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 56 tests
+cargo test -p crsf-core --target x86_64-pc-windows-msvc   # 59 tests
 cargo clippy -p crsf-core --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -11,11 +11,14 @@ cargo fmt --all -- --check
 The `no_std` logic crate is tested on the host: CRSF framing/CRC and
 `LinkStatistics` decoding, axis mapping/deadband/invert, HID report building
 and buttons, failsafe (configurable timeout, safe vs hold-last output, state
-reset/recovery), PT1 smoothing, button hysteresis (band hold/release, h = 0
-single threshold, state reset on safe failsafe), expo curve (0% bit-exact
-identity, 100% cubic, odd symmetry, monotonicity, clamping) and profile
-selection (manual profile vs channel switch above threshold, report output,
-status JSON), config codec v1/v2/v3/v4 round-trip and validation (including
+reset/recovery), PT1 smoothing (lazy f32 seeding, cached `rc` recomputed on
+cutoff change, cached-targets builder matching the wrapper), button hysteresis
+(band hold/release, h = 0 single threshold fast path, state reset on safe
+failsafe), expo curve (integer fixed-point within ±1 LSB of the f32 formula,
+0% bit-exact identity, 100% cubic, odd symmetry, monotonicity, clamping) and
+profile selection (manual profile vs channel switch above threshold, report
+output, status JSON), hold with smoothing off and smoothing toggles,
+config codec v1/v2/v3/v4 round-trip and validation (including
 v2→v3 migration with failsafe/hysteresis defaults and v3→v4 migration with
 expo/profile defaults), the append-only config log (appends without erasing
 until both sectors fill, sector reuse/erase, legacy v1 and single-record
@@ -165,11 +168,13 @@ The harness resets the device to saved factory defaults (`app reset` +
 earlier run cannot leak into the results; serial writes use a timeout so a
 stalled USB CDC endpoint fails fast instead of hanging the run.
 
-RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
-215,040 B, SHA256 `079D434E…`:
+RP2040 Pico + CH340 adapter (no receiver), current main firmware `firmware.uf2`
+215,552 B, SHA256 `CA42F16B…` (post-v0.2.1 HID-tick performance pass; the
+v0.2.1 release assets are the earlier 215,040 B builds and are unchanged):
 
-- **240/240** harness checks (two consecutive runs), **56/56** host unit
-  tests, 23/23 companion Node tests, `hid_hz=1000–1001`,
+- **240/240** harness checks on the optimized build (also passed on the
+  previous optimization revision and on the v0.2.1 firmware), **59/59** host
+  unit tests, 23/23 companion Node tests, `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
   The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
   the newest report; a separate sender task awaits the host), so windows
@@ -190,12 +195,13 @@ RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
   passed with wraps, `app save` persistence and `app reboot` checks.
 - Expo profiles on hardware (section 18): manual Profile 1 (0% expo) kept the
   linear parity raw 1401 → X=16383; Profile 2 with X expo 100% produced
-  X=4096 (expected ~4096) while other axes stayed linear; the CH7 switch
-  selected Profile 1 at raw 1500 (X=16383) and Profile 2 at raw 1501
-  (X=4096); `profile_ch off` returned to the manual profile; profile/expo
-  settings (`profile 1`, `profile_ch off`, `profile_th 1600`, expo
-  `0 1 25` / `1 2 60`) survived `app save` + `app reboot`, after which
-  Profile 2 still produced X=4096 and Z expo 60 gave Z=9010 (expected ~9011).
+  X=4095 (expected ~4096; the integer fixed-point curve is within ±1 LSB of
+  the f32 evaluation) while other axes stayed linear; the CH7 switch selected
+  Profile 1 at raw 1500 (X=16383) and Profile 2 at raw 1501 (X=4095);
+  `profile_ch off` returned to the manual profile; profile/expo settings
+  (`profile 1`, `profile_ch off`, `profile_th 1600`, expo `0 1 25` /
+  `1 2 60`) survived `app save` + `app reboot`, after which Profile 2 still
+  produced X=4095 and Z expo 60 gave Z=9010 (expected ~9011).
 - Failsafe/hysteresis on hardware (section 17): `app set failsafe 1500` kept
   the link active with X=Z=32767 through ~750 ms of silence and reported
   failsafe at age 1501 ms with safe axes after ~1.7 s; `app set
@@ -239,6 +245,58 @@ RP2040 Pico + CH340 adapter (no receiver), current firmware `firmware.uf2`
   `LinkStatistics` valid (LQ ~97–98%, RSSI −53…−48 dBm, SNR 9–10 dB),
   `link_quality_pct` ~96–97, HID `1000 Hz`, jitter ~1.2 ms, 0 missed ticks;
   config migrated from v1 to v2 (`deadband 4`, smoothing off, cutoff 50.0).
+  The v0.2.1 release firmware was also checked on a live receiver with a game
+  using the HID gamepad and the companion open simultaneously (~330 frames/s,
+  RF LQ 100%, RSSI −33 dBm, SNR 10–11 dB, HID 1000 Hz, 0 missed ticks).
+
+### HID tick performance pass (post-v0.2.1 main)
+
+Measured on the bench Pico + CH340 with `python tools\measure_perf.py --sim COM12`
+(150 Hz CRSF simulator; the script temporarily changes RAM settings and
+restores them with `app reset`, never writing flash). `process_*_us` is the
+device's per-tick metric (snapshot + mapping/PT1 + HID report build). Baseline
+= v0.2.1-era build (`403ad70` sources); optimized = current main (`CA42F16B…`,
++512 B UF2).
+
+| Workload | `process_avg_us` before → after | p95 max before → after | max before → after |
+|---|---|---|---|
+| idle active link | 33.0 → 23.0 (−30%) | 43 → 44 | 69 → 46 |
+| telemetry push 50 ms | 34.4 → 24.2 (−30%) | 42 → 44 | 65 → 56 |
+| `app get status` flood (~135 q/s) | 43.0 → 27.6 (−36%) | 73 → 53 | 79 → 61 |
+| PT1 smoothing @ 50 Hz | 96.7 → 72.3 (−25%) | 107 → 98 | 134 → 106 |
+| smoothing @ 50 Hz + telemetry 50 ms | 98.0 → 73.6 (−25%) | 113 → 100 | 133 → 107 |
+| expo 100% on all 6 axes (manual profile 2) | 123.3 → 28.3 (−77%) | 132 → 80 | 153 → 83 |
+| expo 100% + telemetry 50 ms | 124.8 → 28.8 (−77%) | 148 → 81 | 175 → 108 |
+
+On the optimized build: `hid_hz` stayed 1000–1001 and `hid_jitter_max_us` was
+1.08–1.63 ms depending on host USB/CLI load; missed ticks were 0–1 in the
+idle/telemetry/smoothing/expo windows. The synthetic ~135 status queries/s
+flood still triggers 5–9 missed ticks (status JSON formatting and CDC writes
+are synchronous in `cli_task`; that is the next place to optimize if CLI-flood
+latency matters, not the HID tick itself).
+
+What changed (all behavior-preserving for the upstream-parity contract):
+
+- `apply_expo` uses integer fixed point (Q30 for x/x²/x³, Q16 blend weight)
+  instead of f32 software float; `0%` still returns `v` bit-exactly and
+  non-zero expo is within ±1 LSB of the f32 curve (e.g. 16383 @ 100% → 4095).
+- Axis targets (`axis_targets`: mapping + expo) are cached in the 1 kHz tick
+  keyed by `snap.packets` and the config epoch, so the six divisions and expo
+  math run per CRSF frame instead of per 1 ms tick; PT1, hysteresis and
+  failsafe still advance every tick (`build_report_smoothed_cached`).
+- The tick caches the config via `CONFIG_EPOCH` (only re-reads under the
+  critical section after `set_config`), samples `now_ms` once and passes it
+  to `snapshot_at` (no extra `Instant::now()` inside the measured path), and
+  skips the `dt_s` f32 conversion unless smoothing is enabled.
+- `Smoother` keeps integer axes while smoothing is off (no f32 tracking on the
+  default path), seeds the f32 filter lazily when smoothing is enabled (still
+  starting from the current stick position), caches `rc = 1/(2π·cutoff)` and
+  recomputes it only when the clamped cutoff changes; hysteresis `h = 0`
+  uses the simple upstream single-threshold loop.
+- `opt-level = 3` was tried and rejected: the UF2 grew 215,040 → 300,032 B
+  and real-time metrics got worse (13–29 missed ticks and `hid_hz` 995–998
+  under telemetry/CLI load, smoothing `proc_avg` 137 µs), so the release
+  profile stays `opt-level = "s"` + LTO.
 
 ## Comparison against upstream C++
 
