@@ -127,6 +127,17 @@ a bench tool for the simulator harness and passthrough tests
 ([docs/testing.md](docs/testing.md)); do not connect it to GP1 while a
 receiver is attached.
 
+## 3D-printed case
+
+A 3D-printable enclosure for the device (design by Spicha) is available on:
+
+- [Printables — RP2040 CRSF to USB Gamepad](https://www.printables.com/model/1657670-rp2040-crsf-to-usb-gamepad)
+- [Thingiverse — RP2040 CRSF to USB Gamepad](https://www.thingiverse.com/thing:7326230)
+
+<img src="docs/images/enclosure-photo.jpg" alt="3D-printed enclosure (shown open) with an RP2040 board and an ELRS receiver" width="720">
+
+*3D-printed case (shown open) with an RP2040 board and an ELRS receiver wired inside.*
+
 ## Web companion
 
 ![RP2040 CRSF Companion in demo mode: telemetry cards, gamepad preview and channel bars](docs/images/companion-web.png)
