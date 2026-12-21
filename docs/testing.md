@@ -35,42 +35,25 @@ decode cleanly; out-of-range overrides are rejected), random config-log slots
 and bit-flipped records (no flipped record ever passes CRC32 validation), and
 random `serialpassthrough` command lines.
 
-## Companion web tests (`companion-web/`)
+## Companion web tests (separate repository)
 
-```powershell
-cd companion-web
-npm ci
-npm test              # 23 Node tests (node --test, TypeScript type stripping)
-npm run build         # tsc -b + vite build -> dist/index.html (single file)
-```
+The shared Web Serial companion moved to
+[SSpicha/RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+(MIT) in v0.3.0. Its own CI runs `npm ci`, `npm test` (23 Node tests:
+`tests/protocol.test.ts` covers axis order, default/custom map payload,
+validation rules, fork protocol detection, settings ranges, presets,
+calibration, map JSON export/import, history geometry and demo frames;
+`tests/serialService.test.ts` covers newline-delimited JSON parsing, split
+chunks, `# ` prompt stripping, `sendAndWait`, `onClosed` and the stale
+watchdog), `npm run build` and `cmp dist/index.html companion-app.html`.
 
-- `tests/protocol.test.ts` — axis order, default/custom map payload,
-  validation rules, clone helpers, fork protocol detection, settings ranges
-  (cutoff, deadband, failsafe timeout 100–5000 ms, button hysteresis 0–500;
-  fork-only drafts ignored for upstream firmware), cutoff/uptime formatting,
-  tone helpers, demo frames, axis presets (AETR/TAER), calibration
-  capture/apply rules, map JSON export/import round-trip and rejections,
-  telemetry history capping and sparkline geometry, expo profile validation
-  (profile 0–1, switch channel off/0–15, threshold 0–2047, expo 0–100 per
-  profile/axis) and the demo profile fields.
-- `tests/serialService.test.ts` — newline-delimited JSON parsing, split
-  chunks, `# ` prompt stripping, plain text lines, parse errors,
-  `sendAndWait` matching/timeout/disconnect, `onClosed`, stale watchdog.
-
-The built single-file page was checked in Chromium (demo mode, no console
-errors, `npm audit` reports 0 vulnerabilities): all panels render and were
-exercised in the page — 17 telemetry cards, 4 history sparklines, 16 channel
-bars, gamepad preview (Mode 2 / Mode 1 labels switch), calibration wizard
-(start → live samples → `Use captured values` writes min/max into the
-editor), TAER preset (X←CH2, Z←CH1, RX←CH4), mapping editor and console.
-The Gamepad API panel shows an explanatory placeholder when no controller is
-present; with the Pico connected it lists the Windows gamepad and its live
-axes/buttons once the controller sends input. The fork settings controls
-(failsafe timeout, failsafe hold toggle, button hysteresis) render in demo
-mode with the demo status values 500 ms / unchecked / 0 counts, and the expo
-profile block shows 6 axis rows × 2 profile inputs with manual/switch
-selection controls and the active profile label; editing Profile 2 X updated
-only that input (0 → 50).
+The historical Chromium demo-mode verification of the UI (17 telemetry cards,
+4 history sparklines, 16 channel bars, gamepad preview Mode 2/Mode 1,
+calibration wizard, TAER preset, mapping editor, fork settings/expo profile
+controls, Gamepad API panel, `npm audit` 0 vulnerabilities) was done while the
+app lived in `companion-web/` and is preserved in the companion repository's
+git history; the UI sources are the same as `6a5105e` plus the v0.3.0
+standalone packaging changes.
 
 ## Hardware simulator harness (`tools/crsf_debug.py`)
 
@@ -174,7 +157,7 @@ v0.2.1 release assets are the earlier 215,040 B builds and are unchanged):
 
 - **240/240** harness checks on the optimized build (also passed on the
   previous optimization revision and on the v0.2.1 firmware), **59/59** host
-  unit tests, 23/23 companion Node tests, `hid_hz=1000–1001`,
+  unit tests, 23/23 companion Node tests (now in RP2040-CRSF-Companion), `hid_hz=1000–1001`,
   `hid_missed_ticks=0`, `hid_jitter_max_us` ≈ 1.0–1.4 ms at idle/streaming.
   The 1 kHz HID tick is decoupled from USB IN writes (the tick task signals
   the newest report; a separate sender task awaits the host), so windows
@@ -316,24 +299,26 @@ documented in section 7.
 
 ## CI and releases
 
-`.github/workflows/ci.yml` runs on every push and pull request (with Cargo and
-npm caches):
+`.github/workflows/ci.yml` runs on every push and pull request (with Cargo
+caches):
 
 - `host-tests` — `cargo fmt --all -- --check`,
   `cargo clippy -p crsf-core --target x86_64-unknown-linux-gnu --all-targets -- -D warnings`,
   `cargo test -p crsf-core --target x86_64-unknown-linux-gnu` and
   `python3 tools/crsf_debug.py --selftest`;
 - `firmware` — `cargo clippy -p crsf-gamepad-rs --target thumbv6m-none-eabi -- -D warnings`
-  and `cargo build --release -p crsf-gamepad-rs` for `thumbv6m-none-eabi`;
-- `companion-web` — `npm ci`, `npm test`, `npm run build` and
-  `cmp dist/index.html companion-app.html` (the committed single-file build
-  must match the current sources).
+  and `cargo build --release -p crsf-gamepad-rs` for `thumbv6m-none-eabi`.
 
-`.github/workflows/pages.yml` builds and deploys the companion app to GitHub
-Pages on pushes touching `companion-web/`. `.github/workflows/release.yml`
-runs on `v*` tags: it builds `firmware.uf2`, the single-file
-`companion-app.html`, writes `SHA256SUMS.txt` and publishes them as a GitHub
-Release (or uploads/replaces the assets if the release already exists).
+The companion web app has its own CI in
+[RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+(`npm ci`, `npm test`, `npm run build`, `cmp dist/index.html companion-app.html`).
+`.github/workflows/pages.yml` in this repo deploys a small redirect page
+(`pages/`) from the old GitHub Pages URL to the companion's Pages site.
+`.github/workflows/release.yml` runs on `v*` tags: it builds `firmware.uf2`,
+writes `SHA256SUMS.txt` and publishes them as a GitHub Release (or
+uploads/replaces the assets if the release already exists). Companion
+releases (`companion-app.html`, `SHA256SUMS.txt`) are published from
+RP2040-CRSF-Companion starting with its v0.3.0.
 
 Release `v0.2.1` (tag `7c35fb9`, same firmware/companion sources as `403ad70`)
 ran the release workflow end to end: the `firmware` job installs
@@ -344,4 +329,5 @@ sources as the local 215,040 B `079D434E…` build), `companion-app.html`
 (SHA256 `6C382F62…`, identical to the committed build) and `SHA256SUMS.txt`.
 An earlier `v0.2.1` tag run failed at `Install elf2uf2-rs` before publishing
 anything; the tag was moved to the workflow fix commit and re-run
-successfully.
+successfully. (The `companion-app.html` asset was released together with the
+firmware up to v0.2.1; the companion now has its own repository/releases.)

@@ -1215,8 +1215,9 @@ async fn handle_line(
 
 #[embassy_executor::task]
 async fn cli_task(mut cdc: CdcAcmClass<'static, Driver<'static, USB>>, mut flash: CfgFlash) -> ! {
-    // Upstream's own 256-byte cap truncates companion-web `app set map`
-    // payloads (~540 bytes); the fork buffer accepts the whole compact map.
+    // Upstream's old 256-byte cap (before v4.2.0) truncated companion
+    // `app set map` payloads (~530 bytes); the fork buffer accepts the whole
+    // compact map (upstream v4.2.0+ also uses 1024 bytes).
     let mut line: heapless::String<1024> = heapless::String::new();
     let mut buf = [0u8; 64];
     let mut sub = TelemetrySub {

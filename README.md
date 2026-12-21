@@ -35,11 +35,11 @@ It is not a new upstream version — see [NOTICE.md](NOTICE.md).
   expo profiles (0–100% per axis, `y = (1−e)·x + e·x³`, 0% = exact linear
   default, manual profile or RC channel switch with threshold) — through the
   CLI and the web companion.
-- **Web companion**: hosted on GitHub Pages (offline `?demo=1` demo), Web
-  Serial mapping editor with calibration wizard, AETR/TAER presets, map JSON
+- **Shared web companion**: [RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+  (separate MIT repository, hosted on GitHub Pages with offline `?demo=1` demo):
+  Web Serial mapping editor with calibration wizard, AETR/TAER presets, map JSON
   export/import, telemetry sparklines, Gamepad API HID test, settings with
-  expo profiles and raw CLI console; the single-file build is checked by CI
-  (`cmp dist/index.html companion-app.html`) and 23 Node tests.
+  expo profiles and raw CLI console; 23 Node tests and a single-file build.
 - **Upstream-CLI compatible where it matters**: telemetry subscription, `app
   set map`, upstream `app set axis/button/defaults`, `exit`, `get ...` keep
   upstream reply shapes and auto-save semantics; measured differences are in
@@ -53,7 +53,8 @@ It is not a new upstream version — see [NOTICE.md](NOTICE.md).
 4. The board enumerates as USB `1209:0001`: a HID gamepad plus a CDC-ACM COM port.
 
 The COM port speaks the JSON CLI ([docs/cli.md](docs/cli.md)) and works with the
-web companion (`companion-app.html` in Releases, or `companion-web/companion-app.html`).
+shared web companion ([RP2040-CRSF-Companion](https://sspicha.github.io/RP2040-CRSF-Companion/),
+or `companion-app.html` from its Releases).
 With the fork already running, `python tools/flash.py` or the CLI command `dfu`
 reboots into the bootloader without BOOTSEL.
 
@@ -95,11 +96,11 @@ reboots into the bootloader without BOOTSEL.
   (telemetry subscription, extended `app get status`, `app set map`, upstream
   `app set axis/button`, `app set defaults`, `exit`, `get ...`). Reference:
   [docs/cli.md](docs/cli.md).
-- **Web companion** (`companion-web/`): single-file Web Serial app with
-  calibration wizard, AETR/TAER presets, map JSON import/export, telemetry
-  history charts, Gamepad API HID test, filters/failsafe and expo-profile
-  settings, live telemetry, device actions and a raw CLI console; see
-  [companion-web/README.md](companion-web/README.md).
+- **Shared web companion**: [RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+  — single-file Web Serial app with calibration wizard, AETR/TAER presets, map
+  JSON import/export, telemetry history charts, Gamepad API HID test,
+  filters/failsafe and expo-profile settings, live telemetry, device actions
+  and a raw CLI console. It also works with upstream C++ firmware v4.2.0+.
 
 ## Wiring
 
@@ -128,28 +129,19 @@ receiver is attached.
 
 *Web companion in demo mode (`?demo=1`) — live telemetry with history sparklines, gamepad preview with stick-mode toggle and channels.*
 
-**Hosted (HTTPS):** <https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/> —
+The shared Web Serial companion moved to its own repository in v0.3.0:
+**[SSpicha/RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)** (MIT).
+
+**Hosted (HTTPS):** <https://sspicha.github.io/RP2040-CRSF-Companion/> —
 open it in desktop Chrome/Edge, click **Connect** and pick the Pico's COM port.
-Append `?demo=1` (<https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/?demo=1>)
-for a simulated device without hardware.
+Append `?demo=1` (<https://sspicha.github.io/RP2040-CRSF-Companion/?demo=1>)
+for a simulated device without hardware. The old URL
+<https://sspicha.github.io/RP2040-CRSF-Gamepad-RS/> redirects to the new site.
 
-You can also open `companion-app.html` from Releases or the repository
-locally, or run the dev server (Web Serial needs `https://` or `localhost`).
-Besides live telemetry, gamepad preview and the mapping editor, the app has a
-calibration wizard (capture raw stick extremes), AETR/TAER axis presets,
-mapping JSON export/import, telemetry history sparklines, a Mode 2 / Mode 1
-preview toggle, an expo-profile editor (two profiles, manual or channel-switch
-selection) and a HID output test via the browser Gamepad API. The app is one
-static HTML file; the Pages workflow deploys `companion-web/dist` on every
-change under `companion-web/`.
-
-```powershell
-cd companion-web
-npm ci                # Node 20.19+ (tested on Node 24)
-npm run dev           # http://127.0.0.1:5173
-npm test              # 23 Node tests
-npm run build         # -> dist/index.html (single file)
-```
+You can also open `companion-app.html` from the companion repo's Releases. It
+supports both this fork (`0.2.0-fork`) and upstream C++ firmware v4.2.0+
+(`1.0`, fork-only controls hidden). Development, tests and hosting live in the
+companion repository.
 
 ## CLI in brief
 
@@ -200,19 +192,19 @@ Hardware harness (Pico + USB-UART adapter on COM12 as the CRSF simulator; see
 python tools\crsf_debug.py --sim COMx      # 240 checks, Pico CDC auto-detected
 ```
 
-Latest verified state: 240/240 harness checks, 59/59 host unit tests, 23/23
-companion tests, live ELRS receiver working (~327 frames/s, `LinkStatistics`
-valid, HID 1000 Hz, 0 missed ticks). Pushing a `v*` tag runs the release
-workflow, which rebuilds `firmware.uf2` and `companion-app.html`, writes
-`SHA256SUMS.txt` and publishes them to GitHub Releases. Test details and
-scenario list: [docs/testing.md](docs/testing.md).
+Latest verified state: 240/240 harness checks, 59/59 host unit tests, live
+ELRS receiver working (~327 frames/s, `LinkStatistics` valid, HID 1000 Hz,
+0 missed ticks). Companion tests live in [RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+(23/23 Node tests). Pushing a `v*` tag runs the release workflow, which
+rebuilds `firmware.uf2`, writes `SHA256SUMS.txt` and publishes them to GitHub
+Releases. Test details and scenario list: [docs/testing.md](docs/testing.md).
 
 ## Repository layout
 
 ```
 crsf-core/       #![no_std] hardware-independent logic + host tests
 firmware/        # embassy-rp firmware (binary crsf-gamepad-rs)
-companion-web/   # web companion (React + Vite, single-file build, Node tests)
+pages/           # redirect from the old Pages URL to RP2040-CRSF-Companion
 tools/           # crsf_debug.py (simulator/HID/CLI harness), measure_perf.py, flash.py, compare_upstream.py
 docs/            # cli.md, testing.md, upstream-comparison.md
 ```
@@ -222,5 +214,5 @@ docs/            # cli.md, testing.md, upstream-comparison.md
 - [docs/cli.md](docs/cli.md) — CLI protocol reference
 - [docs/testing.md](docs/testing.md) — harness, tests and verification results
 - [docs/upstream-comparison.md](docs/upstream-comparison.md) — hardware comparison vs upstream C++
-- [companion-web/README.md](companion-web/README.md) — web companion, development and hosting
+- [RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion) — shared web companion (separate repo)
 - [NOTICE.md](NOTICE.md) — attribution and ownership

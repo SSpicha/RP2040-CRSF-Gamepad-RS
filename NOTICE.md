@@ -49,8 +49,13 @@ CRSF framer in `crsf-core` (sync/length/CRC8 DVB-S2, `RcChannelsPacked` and
 bytes after the first frame in a read), a CRC32-protected flash config record
 and a host-side test harness.
 
-`companion-web/` is based on the `companion-web` app from the same upstream
-project (Web Serial CLI client for the RP2040 CRSF gamepad) and was updated
-for this fork: extended/fork status fields, smoothing/cutoff/deadband
-controls, device actions, mapping validation, ack/error handling, corrected
-axis order, demo mode via `?demo=1`, tests and a Vite 8 single-file build.
+The shared Web Serial companion started as `companion-web/` in this fork,
+based on the `companion-web` app from the same upstream project (Web Serial
+CLI client for the RP2040 CRSF gamepad), updated for this fork (extended/fork
+status fields, smoothing/cutoff/deadband, failsafe, hysteresis, expo
+profiles, device actions, mapping validation, ack/error handling, corrected
+axis order, demo mode via `?demo=1`, tests and a Vite single-file build). In
+v0.3.0 it was extracted into its own MIT-licensed repository,
+[SSpicha/RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+(git history preserved); it is not vendored here anymore and serves both this
+fork and upstream C++ firmware v4.2.0+.

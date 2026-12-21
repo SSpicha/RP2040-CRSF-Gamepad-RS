@@ -8,8 +8,9 @@ protocol `0.2.0-fork`). Commands are newline-terminated lines:
   app.
 - Legacy text replies (`set smoothing`, `set cutoff`, `version`, `get ...`,
   `exit`, `serialpassthrough`) are terminated by CRLF.
-- The CLI line buffer is 1024 bytes, so compact companion-web `app set map`
-  payloads (~540 bytes) fit; upstream C++ truncates CLI lines at 256 bytes.
+- The CLI line buffer is 1024 bytes, so compact companion `app set map`
+  payloads (~530 bytes) fit. Upstream C++ v4.2.0+ also uses a 1024-byte buffer
+  and order-independent parsing; older upstream builds truncated at 256 bytes.
 - Errors are JSON: `{"type":"error","msg":"..."}` (for example `bad cutoff`,
   `bad smoothing`, `bad axis index`, `min must be < max`, `bad baud`); unknown
   commands answer `{"type":"error","msg":"unknown","cmd":"..."}`.
