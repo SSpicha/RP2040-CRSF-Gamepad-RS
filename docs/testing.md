@@ -152,8 +152,10 @@ earlier run cannot leak into the results; serial writes use a timeout so a
 stalled USB CDC endpoint fails fast instead of hanging the run.
 
 RP2040 Pico + CH340 adapter (no receiver), current main firmware `firmware.uf2`
-215,552 B, SHA256 `CA42F16B…` (post-v0.2.1 HID-tick performance pass; the
-v0.2.1 release assets are the earlier 215,040 B builds and are unchanged):
+215,552 B, SHA256 `CA42F16B…` local build (post-v0.2.1 HID-tick performance
+pass, released as v0.2.2; the v0.2.2 CI Linux asset is the same 215,552 B
+build with SHA256 `9D02966C…`, and the v0.2.1 release assets are the earlier
+215,040 B builds and are unchanged):
 
 - **240/240** harness checks on the optimized build (also passed on the
   previous optimization revision and on the v0.2.1 firmware), **59/59** host
@@ -331,3 +333,11 @@ An earlier `v0.2.1` tag run failed at `Install elf2uf2-rs` before publishing
 anything; the tag was moved to the workflow fix commit and re-run
 successfully. (The `companion-app.html` asset was released together with the
 firmware up to v0.2.1; the companion now has its own repository/releases.)
+
+Release `v0.2.2` (tag at `e18d220`, source includes the HID tick performance
+pass `d41eeac`, the companion extraction and MIT license) ran the updated
+firmware-only release workflow: CI on the tag (`host-tests`, `firmware`)
+passed, and the published assets are `firmware.uf2` 215,552 B (SHA256
+`9D02966C…`, CI Linux build; local Windows build of the same sources
+`CA42F16B…`) and `SHA256SUMS.txt`. The shared companion was released
+separately as RP2040-CRSF-Companion v0.3.0.
