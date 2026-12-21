@@ -9,14 +9,16 @@ It is not a new upstream version.
 
 ## Licensing / ownership
 
-The upstream project (`SSpicha/RP2040-CRSF-to-USB-Gamepad`) belongs to the
-author of this fork; the project owner confirmed this on 2026-12-19 and stated
-that no separate license is required for this repository. No `LICENSE` file is
-added. The fork is an independent Rust implementation and does not vendor
-upstream C++ source code; the upstream checkout was only used locally in a
-temporary directory for behavioural comparison (`docs/upstream-comparison.md`).
-Third-party Rust crates (embassy, etc.) remain under their own licenses
-as declared in `Cargo.lock` and their crate metadata.
+This repository is licensed under the [MIT License](LICENSE)
+(`Copyright (c) 2026 SSpicha`); both workspace crates declare
+`license = "MIT"` in their `Cargo.toml`. The upstream C++ project
+(`SSpicha/RP2040-CRSF-to-USB-Gamepad`) belongs to the author of this fork and
+is also MIT-licensed. The fork is an independent Rust implementation and does
+not vendor upstream C++ source code; the upstream checkout was only used
+locally in a temporary directory for behavioural comparison
+(`docs/upstream-comparison.md`). Third-party Rust crates (embassy, etc.)
+remain under their own licenses as declared in `Cargo.lock` and their crate
+metadata.
 
 ## Upstream behaviour kept for compatibility
 

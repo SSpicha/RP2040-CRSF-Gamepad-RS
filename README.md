@@ -2,12 +2,16 @@
 
 [![CI](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/actions/workflows/ci.yml/badge.svg)](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/SSpicha/RP2040-CRSF-Gamepad-RS?label=release)](https://github.com/SSpicha/RP2040-CRSF-Gamepad-RS/releases/latest)
+[![Companion](https://img.shields.io/badge/companion-RP2040--CRSF--Companion-ff9f1c)](https://github.com/SSpicha/RP2040-CRSF-Companion)
+[![License: MIT](https://img.shields.io/badge/license-MIT-42c983.svg)](LICENSE)
 
 An **independent Rust (embassy) fork** of [SSpicha/RP2040-CRSF-to-USB-Gamepad](https://github.com/SSpicha/RP2040-CRSF-to-USB-Gamepad)
 for RP2040 (Raspberry Pi Pico): turns CRSF/ELRS receiver channels into a USB
 HID gamepad with a CDC-ACM CLI, flash-persisted configuration, PT1 axis
-smoothing, `serialpassthrough`, an upstream-compatible CLI and a web companion.
-It is not a new upstream version — see [NOTICE.md](NOTICE.md).
+smoothing, `serialpassthrough`, an upstream-compatible CLI and a shared web
+companion ([RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion),
+separate MIT repository). It is not a new upstream version — see
+[NOTICE.md](NOTICE.md).
 
 ## Why this fork?
 
@@ -127,7 +131,7 @@ receiver is attached.
 
 ![RP2040 CRSF Companion in demo mode: telemetry cards, gamepad preview and channel bars](docs/images/companion-web.png)
 
-*Web companion in demo mode (`?demo=1`) — live telemetry with history sparklines, gamepad preview with stick-mode toggle and channels.*
+*Shared RP2040 CRSF Companion in demo mode (`?demo=1`) — live telemetry with history sparklines, gamepad preview with stick-mode toggle and channel bars.*
 
 The shared Web Serial companion moved to its own repository in v0.3.0:
 **[SSpicha/RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)** (MIT).
@@ -216,3 +220,12 @@ docs/            # cli.md, testing.md, upstream-comparison.md
 - [docs/upstream-comparison.md](docs/upstream-comparison.md) — hardware comparison vs upstream C++
 - [RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion) — shared web companion (separate repo)
 - [NOTICE.md](NOTICE.md) — attribution and ownership
+- [LICENSE](LICENSE) — MIT License
+
+## License
+
+Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 SSpicha`).
+Third-party Rust crates remain under their own licenses (see `Cargo.lock` and
+crate metadata); the shared companion app is distributed separately from
+[RP2040-CRSF-Companion](https://github.com/SSpicha/RP2040-CRSF-Companion)
+under its own MIT license.
